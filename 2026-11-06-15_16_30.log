@@ -1,0 +1,23 @@
+ 06/11 15:16:30,792 INFO [131994813321344] (pointcloud.cpp:408) Using SSE-optimized pointcloud implementation
+ 06/11 15:16:30,793 DEBUG [131994813321344] (context.cpp:61) Librealsense VERSION: 2.59.1.0
+ 06/11 15:16:30,793 DEBUG [131994813321344] (context.cpp:37) Loading configuration file from: /home/dario/.realsense-config.json
+ 06/11 15:16:30,793 DEBUG [131994813321344] (context.cpp:49) Loaded context configuration: {
+    "dds": {
+        "domain": 0,
+        "enabled": false
+    }
+}
+ 06/11 15:16:30,793 DEBUG [131994813321344] (dispatcher.cpp:14) Dispatcher [polling-device-watcher @ 0x21f092a8] created
+ 06/11 15:16:30,793 DEBUG [131994813321344] (context-libusb.cpp:19) Attempting libusb_init (attempt 1/10)...
+ 06/11 15:16:30,805 INFO [131994813321344] (context-libusb.cpp:25) Found 18 USB devices
+ 06/11 15:16:30,805 DEBUG [131994813321344] (context-libusb.cpp:19) Attempting libusb_init (attempt 1/10)...
+ 06/11 15:16:30,816 INFO [131994813321344] (context-libusb.cpp:25) Found 18 USB devices
+ 06/11 15:16:30,817 DEBUG [131994813321344] (context-libusb.cpp:19) Attempting libusb_init (attempt 1/10)...
+ 06/11 15:16:30,828 INFO [131994813321344] (context-libusb.cpp:25) Found 18 USB devices
+ 06/11 15:16:30,828 DEBUG [131994813321344] (dispatcher.cpp:81) Dispatcher [polling-device-watcher @ 0x21f092a8] started
+ 06/11 15:16:32,828 DEBUG [131994780432064] (context-libusb.cpp:19) Attempting libusb_init (attempt 1/10)...
+ 06/11 15:16:32,841 INFO [131994780432064] (context-libusb.cpp:25) Found 18 USB devices
+ 06/11 15:16:32,841 DEBUG [131994780432064] (context-libusb.cpp:19) Attempting libusb_init (attempt 1/10)...
+ 06/11 15:16:32,853 INFO [131994780432064] (context-libusb.cpp:25) Found 18 USB devices
+ 06/11 15:16:32,853 DEBUG [131994780432064] (context-libusb.cpp:19) Attempting libusb_init (attempt 1/10)...
+ 06/11 15:16:32,865 INFO [131994780432064] (context-libusb.cpp:25) Found 18 USB devices

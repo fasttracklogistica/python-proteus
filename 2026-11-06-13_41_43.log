@@ -1,0 +1,23 @@
+ 06/11 13:41:43,244 INFO [124890421022848] (pointcloud.cpp:408) Using SSE-optimized pointcloud implementation
+ 06/11 13:41:43,244 DEBUG [124890421022848] (context.cpp:61) Librealsense VERSION: 2.59.1.11053
+ 06/11 13:41:43,244 DEBUG [124890421022848] (context.cpp:37) Loading configuration file from: /home/dario/.realsense-config.json
+ 06/11 13:41:43,245 DEBUG [124890421022848] (context.cpp:49) Loaded context configuration: {
+    "dds": {
+        "domain": 0,
+        "enabled": false
+    }
+}
+ 06/11 13:41:43,245 DEBUG [124890421022848] (dispatcher.cpp:14) Dispatcher [udev-device-watcher @ 0x21a8f778] created
+ 06/11 13:41:43,246 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video0 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.0/usb5/5-1/5-1:1.0/video4linux/video0 dev_name=/dev/video0
+ 06/11 13:41:43,246 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video1 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.0/usb5/5-1/5-1:1.0/video4linux/video1 dev_name=/dev/video1
+ 06/11 13:41:43,247 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video2 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.3/usb7/7-1/7-1.4/7-1.4:1.0/video4linux/video2 dev_name=/dev/video2
+ 06/11 13:41:43,247 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video3 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.3/usb7/7-1/7-1.4/7-1.4:1.0/video4linux/video3 dev_name=/dev/video3
+ 06/11 13:41:43,247 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video4 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.3/usb7/7-1/7-1.4/7-1.4:1.0/video4linux/video4 dev_name=/dev/video4
+ 06/11 13:41:43,247 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video5 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.3/usb7/7-1/7-1.4/7-1.4:1.0/video4linux/video5 dev_name=/dev/video5
+ 06/11 13:41:43,247 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video6 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.3/usb7/7-1/7-1.4/7-1.4:1.0/video4linux/video6 dev_name=/dev/video6
+ 06/11 13:41:43,247 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video7 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.3/usb7/7-1/7-1.4/7-1.4:1.0/video4linux/video7 dev_name=/dev/video7
+ 06/11 13:41:43,247 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video8 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.3/usb7/7-1/7-1.4/7-1.4:1.4/video4linux/video8 dev_name=/dev/video8
+ 06/11 13:41:43,247 INFO [124890421022848] (backend-v4l2.cpp:1028) Enumerating UVC video9 v4l_path=/sys/devices/pci0000:00/0000:00:08.3/0000:75:00.3/usb7/7-1/7-1.4/7-1.4:1.4/video4linux/video9 dev_name=/dev/video9
+ 06/11 13:41:43,248 DEBUG [124890421022848] (context-libusb.cpp:19) Attempting libusb_init (attempt 1/10)...
+ 06/11 13:41:43,258 INFO [124890421022848] (context-libusb.cpp:25) Found 18 USB devices
+ 06/11 13:41:43,259 DEBUG [124890421022848] (dispatcher.cpp:81) Dispatcher [udev-device-watcher @ 0x21a8f778] started
