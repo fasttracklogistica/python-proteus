@@ -5,11 +5,12 @@ import struct
 import select
 import threading
 import time
+from datetime import datetime
 import urllib.request
 import pyrealsense2 as rs
 import numpy as np
 import cv2
-from flask import Flask, Response, jsonify
+from flask import Flask, Response, jsonify, send_from_directory
 
 app = Flask(__name__)
 
@@ -19,6 +20,10 @@ MIN_DISTANCE_M = 0.25
 AI_CONFIDENCE = 0.25
 MODEL_PATH = "./yolov5n.onnx"
 MODEL_URL = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5n.onnx"
+CAPTURES_DIR = "./capturas_paquetes"
+
+# Crear carpeta para guardar las fotos reales de los paquetes
+os.makedirs(CAPTURES_DIR, exist_ok=True)
 
 # Zona de trabajo (ROI) sobre la plataforma 14x14" de la Ultegra 2
 ROI_X1, ROI_Y1 = 98, 65
@@ -36,7 +41,7 @@ def encontrar_hidraw_ultegra2():
             with open(uevent_path, "r", errors="ignore") as f:
                 contenido = f.read().upper()
                 if FAIRBANKS_VID in contenido or "FAIRBANKS" in contenido:
-                    hid_name = uevent_path.split("/")[4]  # ej: hidraw2
+                    hid_name = uevent_path.split("/")[4]
                     dev_path = f"/dev/{hid_name}"
                     if os.path.exists(dev_path):
                         return dev_path
@@ -54,7 +59,6 @@ def leer_peso_ultegra2(timeout_sec=0.8):
     try:
         fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
         try:
-            # Vaciar lecturas viejas acumuladas en el buffer del kernel
             while True:
                 r, _, _ = select.select([fd], [], [], 0.01)
                 if r:
@@ -62,7 +66,6 @@ def leer_peso_ultegra2(timeout_sec=0.8):
                 else:
                     break
 
-            # Esperar el paquete HID actual de 6 bytes
             r, _, _ = select.select([fd], [], [], timeout_sec)
             if not r:
                 return 0.0, 0.0, "TIMEOUT_LECTURA", dev_path
@@ -74,7 +77,6 @@ def leer_peso_ultegra2(timeout_sec=0.8):
             report, status_code, unit_code, exp, raw_val = struct.unpack('<BBBbH', data[:6])
             valor = raw_val * (10 ** exp)
 
-            # Estados estándar USB HID POS Scale
             estados_map = {
                 1: "FALLO_BALANZA",
                 2: "CERO",
@@ -87,7 +89,6 @@ def leer_peso_ultegra2(timeout_sec=0.8):
             }
             estado_str = estados_map.get(status_code, f"ESTADO_{status_code}")
 
-            # Unidades estándar USB HID POS Scale (12 = lb, 3 = kg, 2 = g)
             if unit_code == 12:
                 peso_lb = round(valor, 3)
                 peso_kg = round(valor * 0.45359237, 3)
@@ -123,7 +124,6 @@ net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
 net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
 print("[IA] Red neuronal lista.")
 
-# Verificar conexión inicial de la Ultegra 2 HID
 kg_init, lb_init, est_init, dev_init = leer_peso_ultegra2()
 if dev_init:
     print(f"[Balanza Ultegra 2] Detectada en {dev_init} -> {kg_init:.3f} kg / {lb_init:.3f} lb ({est_init})")
@@ -277,8 +277,48 @@ def detectar_objetos_onnx(roi_bgr):
     return detections
 
 
+def guardar_evidencia_fotografica(color_original, detected_items, alert_msg, status_code, peso_kg):
+    """Guarda la foto original limpia y la foto con medidas dibujadas en ./capturas_paquetes."""
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+
+    if detected_items and status_code == "OK":
+        item = detected_items[0]
+        base_name = f"paquete_{timestamp_str}_{item['largo_cm']}x{item['ancho_cm']}x{item['alto_cm']}cm_{peso_kg:.2f}kg"
+    else:
+        base_name = f"escaneo_{timestamp_str}_{status_code}"
+
+    path_original = os.path.join(CAPTURES_DIR, f"{base_name}_original.jpg")
+    path_medida = os.path.join(CAPTURES_DIR, f"{base_name}_medida.jpg")
+
+    # 1. Guardar foto limpia original sin ninguna marca encima
+    cv2.imwrite(path_original, color_original)
+
+    # 2. Dibujar anotaciones sobre una copia y guardar foto de verificación
+    annotated = color_original.copy()
+    cv2.rectangle(annotated, (ROI_X1, ROI_Y1), (ROI_X2, ROI_Y2), (0, 255, 255), 2)
+
+    if alert_msg:
+        cv2.rectangle(annotated, (15, 10), (625, 45), (0, 0, 200), -1)
+        cv2.putText(annotated, alert_msg, (25, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+
+    if detected_items:
+        color_box = (0, 0, 255) if len(detected_items) > 1 else (0, 255, 0)
+        for item in detected_items:
+            cv2.drawContours(annotated, [item["box"]], 0, color_box, 3)
+            cx, cy = item["center"]
+            cv2.circle(annotated, (cx, cy), 4, (0, 0, 255), -1)
+            cv2.rectangle(annotated, (max(5, cx - 145), max(5, cy - 22)), (cx + 150, cy + 5), (0, 0, 0), -1)
+            cv2.putText(annotated, item["label"], (max(10, cx - 140), max(30, cy)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.58, color_box, 2, cv2.LINE_AA)
+
+    cv2.imwrite(path_medida, annotated)
+    print(f"[FOTO GUARDADA] Original: {path_original} | Medida: {path_medida}")
+    return path_original, path_medida
+
+
 def medir_paquete_actual():
-    """Captura dimensiones 3D con IA + peso USB HID de la balanza Fairbanks Ultegra 2."""
+    """Captura dimensiones 3D con IA + peso USB HID + guarda fotos de evidencia."""
     global last_measurement, last_alert_message, last_payload_json
     with frame_lock:
         if latest_color_image is None or latest_depth_image is None:
@@ -381,6 +421,11 @@ def medir_paquete_actual():
     elif not detected_items:
         status_code = "SIN_PAQUETE"
 
+    # Guardar ambas fotos (original limpia y anotada)
+    foto_orig, foto_med = guardar_evidencia_fotografica(
+        color_image, detected_items, alert_msg, status_code, peso_kg
+    )
+
     if detected_items and status_code == "OK":
         item = detected_items[0]
         payload = {
@@ -392,6 +437,8 @@ def medir_paquete_actual():
             "peso_lb": peso_lb,
             "balanza_estado": estado_balanza,
             "balanza_puerto": puerto_hid,
+            "foto_original": foto_orig,
+            "foto_medida": foto_med,
             "timestamp": int(time.time())
         }
         print(f"\n=======================================================")
@@ -405,6 +452,8 @@ def medir_paquete_actual():
             "peso_lb": peso_lb,
             "balanza_estado": estado_balanza,
             "balanza_puerto": puerto_hid,
+            "foto_original": foto_orig,
+            "foto_medida": foto_med,
             "timestamp": int(time.time())
         }
         print(f"\n[AVISO] Estado: {status_code} | Peso Ultegra 2: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{estado_balanza}]\n")
@@ -422,7 +471,8 @@ def console_listener():
     calibrar_base()
     print("\n" + "=" * 55)
     print(" DIMENSIONADOR + BALANZA ULTEGRA 2 HID LISTO")
-    print(" Presione [ENTER] para capturar dimensiones y peso.")
+    print(f" Fotos guardadas en: {os.path.abspath(CAPTURES_DIR)}")
+    print(" Presione [ENTER] para medir, pesar y guardar foto.")
     print("=" * 55 + "\n")
     while True:
         try:
@@ -476,8 +526,9 @@ def index():
 <body style="background:#111;color:#fff;font-family:sans-serif;text-align:center;">
     <h3>Dimensionador 3D + Balanza Ultegra 2 (USB HID)</h3>
     <button onclick="fetch('/calibrate', {method:'POST'})" style="padding:10px 18px;font-size:15px;background:#007bff;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Calibrar Altura Base</button>
-    <button onclick="fetch('/scan', {method:'POST'})" style="padding:10px 22px;font-size:15px;background:#28a745;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Medir + Pesar [ENTER]</button>
-    <button onclick="fetch('/test-balanza').then(r=>r.json()).then(d=>alert(JSON.stringify(d, null, 2)))" style="padding:10px 18px;font-size:15px;background:#6c757d;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-bottom:12px;">Probar Balanza HID</button><br/>
+    <button onclick="fetch('/scan', {method:'POST'})" style="padding:10px 22px;font-size:15px;background:#28a745;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Medir + Pesar + Guardar Foto [ENTER]</button>
+    <button onclick="fetch('/test-balanza').then(r=>r.json()).then(d=>alert(JSON.stringify(d, null, 2)))" style="padding:10px 18px;font-size:15px;background:#6c757d;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Probar Balanza HID</button>
+    <a href="/fotos" target="_blank" style="padding:10px 18px;font-size:15px;background:#fd7e14;color:#fff;text-decoration:none;border-radius:4px;display:inline-block;margin-bottom:12px;">Ver Fotos Guardadas</a><br/>
     <img src="/video" style="max-width:100%;border:2px solid #333;"/>
     <script>
         document.addEventListener('keydown', function(e) {
@@ -488,6 +539,25 @@ def index():
     </script>
 </body>
 </html>'''
+
+
+@app.route('/fotos')
+def listar_fotos():
+    """Galería rápida en el navegador para revisar las fotos reales guardadas."""
+    archivos = sorted(os.listdir(CAPTURES_DIR), reverse=True)
+    html = '<html><body style="background:#111;color:#fff;font-family:sans-serif;padding:20px;">'
+    html += '<h2>Fotos Guardadas de Paquetes</h2><div style="display:flex;flex-wrap:wrap;gap:16px;">'
+    for f in archivos:
+        if f.endswith('.jpg'):
+            html += f'<div style="background:#222;padding:10px;border-radius:6px;max-width:320px;">'
+            html += f'<img src="/capturas/{f}" style="width:100%;border-radius:4px;"/><p style="font-size:12px;word-break:break-all;">{f}</p></div>'
+    html += '</div></body></html>'
+    return html
+
+
+@app.route('/capturas/<path:filename>')
+def servir_captura(filename):
+    return send_from_directory(CAPTURES_DIR, filename)
 
 
 @app.route('/test-balanza', methods=['GET'])
