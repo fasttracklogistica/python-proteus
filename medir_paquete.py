@@ -1,5 +1,8 @@
 import sys
 import os
+import glob
+import struct
+import select
 import threading
 import time
 import urllib.request
@@ -10,16 +13,103 @@ from flask import Flask, Response, jsonify
 
 app = Flask(__name__)
 
-# --- CONFIGURACIÓN ---
+# --- CONFIGURACIÓN CÁMARA E IA ---
 MAX_DISTANCE_M = 2.2
 MIN_DISTANCE_M = 0.25
 AI_CONFIDENCE = 0.25
 MODEL_PATH = "./yolov5n.onnx"
 MODEL_URL = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5n.onnx"
 
-# Zona de trabajo (ROI) sobre la plataforma gris de la balanza
+# Zona de trabajo (ROI) sobre la plataforma 14x14" de la Ultegra 2
 ROI_X1, ROI_Y1 = 98, 65
 ROI_X2, ROI_Y2 = 432, 422
+
+# --- CONFIGURACIÓN BALANZA FAIRBANKS ULTEGRA 2 (USB HID) ---
+FAIRBANKS_VID = "00000B67"
+FAIRBANKS_PID = "0000555E"
+
+
+def encontrar_hidraw_ultegra2():
+    """Busca automáticamente el /dev/hidraw* correspondiente a Fairbanks Scales (0B67:555E)."""
+    for uevent_path in sorted(glob.glob("/sys/class/hidraw/hidraw*/device/uevent")):
+        try:
+            with open(uevent_path, "r", errors="ignore") as f:
+                contenido = f.read().upper()
+                if FAIRBANKS_VID in contenido or "FAIRBANKS" in contenido:
+                    hid_name = uevent_path.split("/")[4]  # ej: hidraw2
+                    dev_path = f"/dev/{hid_name}"
+                    if os.path.exists(dev_path):
+                        return dev_path
+        except Exception:
+            continue
+    return None
+
+
+def leer_peso_ultegra2(timeout_sec=0.8):
+    """Lee la trama HID de 6 bytes de la Ultegra 2 y devuelve (peso_kg, peso_lb, estado_str, puerto)."""
+    dev_path = encontrar_hidraw_ultegra2()
+    if not dev_path:
+        return 0.0, 0.0, "SIN_BALANZA_USB", None
+
+    try:
+        fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            # Vaciar lecturas viejas acumuladas en el buffer del kernel
+            while True:
+                r, _, _ = select.select([fd], [], [], 0.01)
+                if r:
+                    os.read(fd, 64)
+                else:
+                    break
+
+            # Esperar el paquete HID actual de 6 bytes
+            r, _, _ = select.select([fd], [], [], timeout_sec)
+            if not r:
+                return 0.0, 0.0, "TIMEOUT_LECTURA", dev_path
+
+            data = os.read(fd, 6)
+            if len(data) < 6:
+                return 0.0, 0.0, "TRAMA_INCOMPLETA", dev_path
+
+            report, status_code, unit_code, exp, raw_val = struct.unpack('<BBBbH', data[:6])
+            valor = raw_val * (10 ** exp)
+
+            # Estados estándar USB HID POS Scale
+            estados_map = {
+                1: "FALLO_BALANZA",
+                2: "CERO",
+                3: "EN_MOVIMIENTO",
+                4: "ESTABLE",
+                5: "BAJO_CERO",
+                6: "SOBRECARGA_150LB",
+                7: "NECESITA_CALIBRACION",
+                8: "NECESITA_CERO"
+            }
+            estado_str = estados_map.get(status_code, f"ESTADO_{status_code}")
+
+            # Unidades estándar USB HID POS Scale (12 = lb, 3 = kg, 2 = g)
+            if unit_code == 12:
+                peso_lb = round(valor, 3)
+                peso_kg = round(valor * 0.45359237, 3)
+            elif unit_code == 3:
+                peso_kg = round(valor, 3)
+                peso_lb = round(valor / 0.45359237, 3)
+            elif unit_code == 2:
+                peso_kg = round(valor / 1000.0, 3)
+                peso_lb = round(peso_kg / 0.45359237, 3)
+            else:
+                peso_lb = round(valor, 3)
+                peso_kg = round(valor * 0.45359237, 3)
+
+            return peso_kg, peso_lb, estado_str, dev_path
+        finally:
+            os.close(fd)
+
+    except PermissionError:
+        return 0.0, 0.0, f"SIN_PERMISO_EN_{dev_path}", dev_path
+    except Exception as e:
+        return 0.0, 0.0, f"ERROR_{e}", dev_path
+
 
 # Descargar automáticamente YOLOv5n ONNX (7.5 MB) desde GitHub oficial si no existe
 if not os.path.exists(MODEL_PATH):
@@ -31,7 +121,14 @@ print("[IA] Cargando red neuronal YOLOv5n en OpenCV DNN (CPU)...")
 net = cv2.dnn.readNetFromONNX(MODEL_PATH)
 net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
 net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
-print("[IA] Red neuronal lista (0 MB extra, sin GPU).")
+print("[IA] Red neuronal lista.")
+
+# Verificar conexión inicial de la Ultegra 2 HID
+kg_init, lb_init, est_init, dev_init = leer_peso_ultegra2()
+if dev_init:
+    print(f"[Balanza Ultegra 2] Detectada en {dev_init} -> {kg_init:.3f} kg / {lb_init:.3f} lb ({est_init})")
+else:
+    print("[Balanza Ultegra 2] AVISO: No se encontró dispositivo Fairbanks HID al iniciar.")
 
 # Validar cámara Intel RealSense
 ctx = rs.context()
@@ -79,16 +176,15 @@ latest_depth_image = None
 last_measurement_lock = threading.Lock()
 last_measurement = []
 last_alert_message = ""
+last_payload_json = {}
 cached_base_depth_m = None
 
 
 def pixel_to_3d(x, y, depth_m):
-    """Convierte un píxel (x, y) con profundidad real a coordenadas métricas 3D (X, Y, Z)."""
     return np.array(rs.rs2_deproject_pixel_to_point(intrinsics, [float(x), float(y)], float(depth_m)))
 
 
 def calibrar_base():
-    """Guarda la distancia 3D de la balanza vacía para calcular el alto del paquete."""
     global cached_base_depth_m
     with frame_lock:
         if latest_depth_image is None:
@@ -99,15 +195,13 @@ def calibrar_base():
     valid_depths = roi_depth[(roi_depth > MIN_DISTANCE_M) & (roi_depth < MAX_DISTANCE_M)]
     if len(valid_depths) > 40:
         cached_base_depth_m = float(np.median(valid_depths))
-        print(f"[CALIBRACIÓN 3D OK] Distancia base balanza: {cached_base_depth_m:.3f} m")
+        print(f"[CALIBRACIÓN 3D OK] Distancia base Ultegra 2: {cached_base_depth_m:.3f} m")
     else:
         cached_base_depth_m = None
-        print("[AVISO CALIBRACIÓN] Pocos puntos 3D en la base; se usará el entorno inmediato de la caja.")
     return True
 
 
 def camera_worker():
-    """Hilo continuo de adquisición de frames desde RealSense."""
     global latest_color_image, latest_depth_image
     while True:
         try:
@@ -135,14 +229,12 @@ def camera_worker():
 
 
 def detectar_objetos_onnx(roi_bgr):
-    """Ejecuta YOLOv5n ONNX (7.5 MB de GitHub) usando OpenCV DNN puro en CPU."""
     orig_h, orig_w = roi_bgr.shape[:2]
     img_resized = cv2.resize(roi_bgr, (640, 640))
     blob = cv2.dnn.blobFromImage(img_resized, 1 / 255.0, (640, 640), swapRB=True, crop=False)
     net.setInput(blob)
     outputs = net.forward()
 
-    # Salida YOLOv5: (1, 25200, 85) -> [cx, cy, w, h, obj_conf, 80_clases...]
     predictions = np.squeeze(outputs)
     obj_conf = predictions[:, 4]
     predictions = predictions[obj_conf > AI_CONFIDENCE]
@@ -186,16 +278,19 @@ def detectar_objetos_onnx(roi_bgr):
 
 
 def medir_paquete_actual():
-    """1) La IA (YOLOv5n) detecta el paquete en RGB sobre la balanza gris.
-       2) El sensor 3D extrae Largo, Ancho y Alto reales en centímetros."""
-    global last_measurement, last_alert_message
+    """Captura dimensiones 3D con IA + peso USB HID de la balanza Fairbanks Ultegra 2."""
+    global last_measurement, last_alert_message, last_payload_json
     with frame_lock:
         if latest_color_image is None or latest_depth_image is None:
             print("[AVISO] La cámara aún no ha capturado frames.")
-            return
+            return {}
         color_image = latest_color_image.copy()
         depth_image = latest_depth_image.copy()
 
+    # 1. Leer peso HID de la Ultegra 2
+    peso_kg, peso_lb, estado_balanza, puerto_hid = leer_peso_ultegra2()
+
+    # 2. Detectar paquete con IA
     roi_crop = color_image[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
     detections = detectar_objetos_onnx(roi_crop)
 
@@ -203,7 +298,6 @@ def medir_paquete_actual():
     hand_detected = False
 
     for det in detections:
-        # Clase 0 en COCO es 'person' (mano o brazo del operador)
         if det["class_id"] == 0:
             hand_detected = True
             continue
@@ -217,7 +311,6 @@ def medir_paquete_actual():
         if (x2 - x1) < 15 or (y2 - y1) < 15:
             continue
 
-        # Refinar el ángulo rotado exacto de la caja dentro del recuadro detectado por la IA
         sub_roi = roi_crop[max(0, y):min(roi_crop.shape[0], y + bh), max(0, x):min(roi_crop.shape[1], x + bw)]
         gray = cv2.cvtColor(sub_roi, cv2.COLOR_BGR2GRAY)
         edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 35, 110)
@@ -231,7 +324,6 @@ def medir_paquete_actual():
         else:
             box_pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.int32)
 
-        # Medición 3D dentro de la caja detectada
         obj_depths = depth_image[y1:y2, x1:x2]
         valid_obj = obj_depths[(obj_depths > MIN_DISTANCE_M) & (obj_depths < MAX_DISTANCE_M)]
 
@@ -242,7 +334,6 @@ def medir_paquete_actual():
         else:
             top_distance_m = 1.0
 
-        # Calcular distancia de la base alrededor de la caja si no hay calibración previa
         if cached_base_depth_m is not None:
             base_m = cached_base_depth_m
         else:
@@ -265,39 +356,73 @@ def medir_paquete_actual():
         ancho_cm = round(min(side_1_cm, side_2_cm), 1)
 
         cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
-        label = f"{largo_cm:.1f} x {ancho_cm:.1f} x {alto_cm:.1f} cm"
+        label = f"{largo_cm:.1f}x{ancho_cm:.1f}x{alto_cm:.1f}cm | {peso_kg:.3f}kg"
 
         detected_items.append({
             "box": box_pts,
             "label": label,
-            "center": (cx, cy)
+            "center": (cx, cy),
+            "largo_cm": largo_cm,
+            "ancho_cm": ancho_cm,
+            "alto_cm": alto_cm
         })
 
-        print(f"\n=======================================================")
-        print(f"[IA YOLOv5n + 3D] Largo: {largo_cm:.1f} cm | Ancho: {ancho_cm:.1f} cm | Alto: {alto_cm:.1f} cm")
-        print(f"=======================================================\n")
-
     alert_msg = ""
+    status_code = "OK"
     if hand_detected:
-        alert_msg = "ALERTA IA: Mano/Brazo detectado en la zona"
-        print("\n[ALERTA IA] Mano o brazo detectado. Medicion bloqueada.\n")
+        alert_msg = "ALERTA IA: Mano/Brazo detectado en la Ultegra 2"
+        status_code = "ERROR_MANO"
     elif len(detected_items) > 1:
         alert_msg = f"ALERTA IA: {len(detected_items)} paquetes detectados juntos"
-        print(f"\n[ALERTA IA] {len(detected_items)} objetos detectados al mismo tiempo.\n")
+        status_code = "ERROR_MULTIPLES_CAJAS"
+    elif estado_balanza == "EN_MOVIMIENTO":
+        alert_msg = "ALERTA BALANZA: Peso estabilizando, espere..."
+        status_code = "PESO_INESTABLE"
     elif not detected_items:
-        print("\n[AVISO IA] No se detecto ningun paquete dentro del recuadro.\n")
+        status_code = "SIN_PAQUETE"
+
+    if detected_items and status_code == "OK":
+        item = detected_items[0]
+        payload = {
+            "status": "OK",
+            "largo_cm": item["largo_cm"],
+            "ancho_cm": item["ancho_cm"],
+            "alto_cm": item["alto_cm"],
+            "peso_kg": peso_kg,
+            "peso_lb": peso_lb,
+            "balanza_estado": estado_balanza,
+            "balanza_puerto": puerto_hid,
+            "timestamp": int(time.time())
+        }
+        print(f"\n=======================================================")
+        print(f"[MEDICIÓN COMPLETA] {item['largo_cm']} x {item['ancho_cm']} x {item['alto_cm']} cm | Peso: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{estado_balanza}]")
+        print(f"=======================================================\n")
+    else:
+        payload = {
+            "status": status_code,
+            "mensaje": alert_msg or "No se detectó caja sobre la Ultegra 2",
+            "peso_kg": peso_kg,
+            "peso_lb": peso_lb,
+            "balanza_estado": estado_balanza,
+            "balanza_puerto": puerto_hid,
+            "timestamp": int(time.time())
+        }
+        print(f"\n[AVISO] Estado: {status_code} | Peso Ultegra 2: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{estado_balanza}]\n")
 
     with last_measurement_lock:
         last_measurement = detected_items
         last_alert_message = alert_msg
+        last_payload_json = payload
+
+    return payload
 
 
 def console_listener():
     time.sleep(1.5)
     calibrar_base()
     print("\n" + "=" * 55)
-    print(" SISTEMA IA (YOLOv5n GITHUB 7.5MB) + 3D LISTO")
-    print(" Presione [ENTER] para escanear.")
+    print(" DIMENSIONADOR + BALANZA ULTEGRA 2 HID LISTO")
+    print(" Presione [ENTER] para capturar dimensiones y peso.")
     print("=" * 55 + "\n")
     while True:
         try:
@@ -332,11 +457,11 @@ def generate_frames():
                 cv2.drawContours(output, [item["box"]], 0, color_box, 3)
                 cx, cy = item["center"]
                 cv2.circle(output, (cx, cy), 4, (0, 0, 255), -1)
-                cv2.rectangle(output, (max(5, cx - 115), max(5, cy - 22)), (cx + 120, cy + 5), (0, 0, 0), -1)
-                cv2.putText(output, item["label"], (max(10, cx - 110), max(30, cy)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, color_box, 2, cv2.LINE_AA)
+                cv2.rectangle(output, (max(5, cx - 145), max(5, cy - 22)), (cx + 150, cy + 5), (0, 0, 0), -1)
+                cv2.putText(output, item["label"], (max(10, cx - 140), max(30, cy)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.58, color_box, 2, cv2.LINE_AA)
         elif not alert_msg:
-            cv2.putText(output, "Coloque la caja dentro del recuadro y presione [ENTER]", (20, 35),
+            cv2.putText(output, "Coloque caja en Ultegra 2 y presione [ENTER]", (20, 35),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
 
         _, buffer = cv2.imencode('.jpg', output)
@@ -349,9 +474,10 @@ def generate_frames():
 def index():
     return '''<html>
 <body style="background:#111;color:#fff;font-family:sans-serif;text-align:center;">
-    <h3>Intel RealSense - IA YOLOv5n (GitHub) + 3D</h3>
+    <h3>Dimensionador 3D + Balanza Ultegra 2 (USB HID)</h3>
     <button onclick="fetch('/calibrate', {method:'POST'})" style="padding:10px 18px;font-size:15px;background:#007bff;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Calibrar Altura Base</button>
-    <button onclick="fetch('/scan', {method:'POST'})" style="padding:10px 22px;font-size:15px;background:#28a745;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-bottom:12px;">Escanear con IA [ENTER]</button><br/>
+    <button onclick="fetch('/scan', {method:'POST'})" style="padding:10px 22px;font-size:15px;background:#28a745;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Medir + Pesar [ENTER]</button>
+    <button onclick="fetch('/test-balanza').then(r=>r.json()).then(d=>alert(JSON.stringify(d, null, 2)))" style="padding:10px 18px;font-size:15px;background:#6c757d;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-bottom:12px;">Probar Balanza HID</button><br/>
     <img src="/video" style="max-width:100%;border:2px solid #333;"/>
     <script>
         document.addEventListener('keydown', function(e) {
@@ -364,6 +490,17 @@ def index():
 </html>'''
 
 
+@app.route('/test-balanza', methods=['GET'])
+def test_balanza_endpoint():
+    kg, lb, estado, puerto = leer_peso_ultegra2()
+    return jsonify({
+        "puerto_hid": puerto,
+        "peso_kg": kg,
+        "peso_lb": lb,
+        "estado": estado
+    })
+
+
 @app.route('/calibrate', methods=['POST', 'GET'])
 def calibrate_endpoint():
     ok = calibrar_base()
@@ -372,8 +509,8 @@ def calibrate_endpoint():
 
 @app.route('/scan', methods=['POST', 'GET'])
 def scan_endpoint():
-    medir_paquete_actual()
-    return jsonify({"status": "ok"})
+    payload = medir_paquete_actual()
+    return jsonify(payload)
 
 
 @app.route('/video')
