@@ -340,7 +340,7 @@ def ejecutar_mobilesam_en_imagen(img_bgr, pos_points, neg_points):
         mask_2d = cv2.resize(mask_2d.astype(np.float32), (orig_w, orig_h))
 
     binary_mask = (mask_2d > 0.0).astype(np.uint8) * 255
-    return cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    return cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
 
 
 def calibrar_base(manual_roi=None):
@@ -435,10 +435,10 @@ def detectar_mano_yolo(roi_bgr):
 
 def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
     """
-    Aísla el paquete con precisión eliminando bordes de sombra LiDAR:
-    1. Detecta elevación 3D y contraste RGB contra el fondo calibrado.
-    2. Si el objeto tiene altura > 2.5 cm, recorta solo la meseta superior (tapa de la caja)
-       para que las paredes inclinadas o sombras laterales no ensanchen el rectángulo.
+    Detecta tanto cajas pequeñas como cajas XL que ocupan hasta el 96% del ROI:
+    - Une diferencia RGB contra el fondo calibrado + elevación 3D.
+    - Coloca puntos negativos dinámicamente solo en los píxeles libres alrededor de la caja
+      (nunca en esquinas fijas donde podría estar apoyada una caja grande).
     """
     h, w = roi_bgr.shape[:2]
     valid_mask = (roi_depth > MIN_DISTANCE_M) & (roi_depth < MAX_DISTANCE_M)
@@ -452,11 +452,18 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
         lab_curr = cv2.cvtColor(blur_curr, cv2.COLOR_BGR2LAB).astype(np.float32)
         lab_ref = cv2.cvtColor(blur_ref, cv2.COLOR_BGR2LAB).astype(np.float32)
 
-        l_offset = np.median(lab_curr[:, :, 0] - lab_ref[:, :, 0])
-        diff_l = np.abs((lab_curr[:, :, 0] - l_offset) - lab_ref[:, :, 0]) * 0.45
+        # Usar mediana de los bordes exteriores (donde aún se ve fondo) para compensar exposición
+        border_diff = np.concatenate([
+            (lab_curr[0, :, 0] - lab_ref[0, :, 0]),
+            (lab_curr[-1, :, 0] - lab_ref[-1, :, 0]),
+            (lab_curr[:, 0, 0] - lab_ref[:, 0, 0]),
+            (lab_curr[:, -1, 0] - lab_ref[:, -1, 0])
+        ])
+        l_offset = float(np.median(border_diff))
+        diff_l = np.abs((lab_curr[:, :, 0] - l_offset) - lab_ref[:, :, 0]) * 0.55
         diff_ab = np.linalg.norm(lab_curr[:, :, 1:] - lab_ref[:, :, 1:], axis=2) * 1.8
         total_diff = diff_l + diff_ab
-        _, vis_mask = cv2.threshold(np.clip(total_diff, 0, 255).astype(np.uint8), 28, 255, cv2.THRESH_BINARY)
+        _, vis_mask = cv2.threshold(np.clip(total_diff, 0, 255).astype(np.uint8), 26, 255, cv2.THRESH_BINARY)
     else:
         lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
         m = max(6, min(12, h // 8, w // 8))
@@ -468,7 +475,7 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
         ])
         bg_color = np.median(sample_pts, axis=0)
         diff = np.linalg.norm(lab.astype(np.float32) - bg_color.astype(np.float32), axis=2)
-        _, vis_mask = cv2.threshold(diff.astype(np.uint8), 28, 255, cv2.THRESH_BINARY)
+        _, vis_mask = cv2.threshold(diff.astype(np.uint8), 26, 255, cv2.THRESH_BINARY)
 
     # 2. Máscara 3D contra el mapa calibrado
     elev_mask = np.zeros((h, w), dtype=np.uint8)
@@ -482,17 +489,18 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
         elevated = ((cached_base_depth_m - roi_depth) > 0.015) & valid_mask
         elev_mask = (elevated.astype(np.uint8)) * 255
 
-    # Limpiar ruido fino antes de unir
     vis_mask = cv2.morphologyEx(vis_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     elev_mask = cv2.morphologyEx(elev_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
+    # Cerrar huecos internos (etiquetas blancas o logos negros sobre cajas grandes)
     combined_mask = cv2.bitwise_or(vis_mask, elev_mask)
-    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
     combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
     contours, _ = cv2.findContours(combined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     roi_area = h * w
-    valid_cnts = [c for c in contours if 350 < cv2.contourArea(c) < (roi_area * 0.70)]
+    # Permitir hasta el 96% del ROI para cajas grandes como la de ThinkPad
+    valid_cnts = [c for c in contours if 350 < cv2.contourArea(c) < (roi_area * 0.96)]
 
     if not valid_cnts:
         return None, [], 0, combined_mask
@@ -507,25 +515,24 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
         cx_c = M_c["m10"] / M_c["m00"]
         cy_c = M_c["m01"] / M_c["m00"]
         dist = np.hypot(cx_c - roi_cx, cy_c - roi_cy)
-        return area / (1.0 + (dist / 50.0))
+        return area / (1.0 + (dist / 60.0))
 
     biggest = max(valid_cnts, key=score_contorno)
     max_area = cv2.contourArea(biggest)
     real_packages = [c for c in valid_cnts if cv2.contourArea(c) >= (max_area * 0.35)]
 
-    # Refinar la máscara quedándonos solo con la meseta superior de la caja (evita desborde lateral sobre el plato)
+    # Refinar la meseta superior solo si el objeto ocupa menos del 55% del ROI (cajas altas y angostas)
     obj_only = np.zeros((h, w), dtype=np.uint8)
     cv2.drawContours(obj_only, [biggest], -1, 255, -1)
     obj_depths = roi_depth[(obj_only == 255) & valid_mask]
 
-    if len(obj_depths) > 20 and cached_base_depth_m is not None:
+    if len(obj_depths) > 20 and cached_base_depth_m is not None and max_area < (roi_area * 0.55):
         top_d = float(np.percentile(obj_depths, 25))
         box_height_m = cached_base_depth_m - top_d
-        # Si la caja mide más de 3 cm de alto, filtrar los píxeles de transición/sombra lateral
         if box_height_m > 0.030:
             plateau = (roi_depth <= (top_d + 0.025)) & (obj_only == 255) & valid_mask
             plateau_mask = (plateau.astype(np.uint8)) * 255
-            plateau_mask = cv2.morphologyEx(plateau_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+            plateau_mask = cv2.morphologyEx(plateau_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
             plateau_mask = cv2.morphologyEx(plateau_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
             p_cnts, _ = cv2.findContours(plateau_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if p_cnts and cv2.contourArea(max(p_cnts, key=cv2.contourArea)) > 350:
@@ -539,56 +546,60 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
     cx = int(M["m10"] / M["m00"])
     cy = int(M["m01"] / M["m00"])
 
-    # Puntos negativos bien pegados fuera del contorno para frenar cualquier expansión lateral de MobileSAM
-    dilated = cv2.dilate(combined_mask, np.ones((19, 19), np.uint8), iterations=1)
-    ring_neg = cv2.subtract(dilated, cv2.dilate(combined_mask, np.ones((9, 9), np.uint8), iterations=1))
+    # Puntos negativos dinámicos: buscar SOLO en píxeles donde combined_mask == 0 (fondo real visible)
+    free_bg = (combined_mask == 0).astype(np.uint8) * 255
+    # Erosionar un poco el fondo libre para asegurar que los puntos negativos no toquen el borde de la caja
+    free_bg_safe = cv2.erode(free_bg, np.ones((5, 5), np.uint8), iterations=1)
+    fy, fx = np.where(free_bg_safe > 0)
+    if len(fx) == 0:
+        fy, fx = np.where(free_bg > 0)
 
-    neg_points = [
-        (8, 8), (w - 8, 8), (8, h - 8), (w - 8, h - 8)
-    ]
-    ry, rx = np.where(ring_neg > 0)
-    if len(rx) >= 8:
-        idxs = np.linspace(0, len(rx) - 1, 8, dtype=int)
+    neg_points = []
+    if len(fx) >= 4:
+        num_pts = min(10, len(fx))
+        idxs = np.linspace(0, len(fx) - 1, num_pts, dtype=int)
         for idx in idxs:
-            neg_points.append((int(rx[idx]), int(ry[idx])))
+            neg_points.append((int(fx[idx]), int(fy[idx])))
 
     return (cx, cy), neg_points, len(real_packages), combined_mask
 
 
 def segmentar_paquete_mobilesam(roi_bgr, seed_xy, neg_points, fallback_mask):
     """
-    Ejecuta MobileSAM con 1 punto semilla central y anillo negativo alrededor del paquete,
-    intersectando con la máscara depurada para evitar saltos laterales en el ancho.
+    Ejecuta MobileSAM y acepta paquetes de hasta el 96% del ROI (cajas grandes XL),
+    ajustando el rectángulo mínimo exterior.
     """
     orig_h, orig_w = roi_bgr.shape[:2]
     roi_area = orig_h * orig_w
 
     sam_mask = ejecutar_mobilesam_en_imagen(roi_bgr, [seed_xy], neg_points)
 
-    # Intersectar MobileSAM con una tolerancia máxima de 6px alrededor de fallback_mask
-    # Esto permite a MobileSAM ajustar los bordes rectos de la caja sin jamás saltar al plato negro
-    allowed_zone = cv2.dilate(fallback_mask, np.ones((7, 7), np.uint8), iterations=1)
+    allowed_zone = cv2.dilate(fallback_mask, np.ones((9, 9), np.uint8), iterations=1)
     refined_mask = cv2.bitwise_and(sam_mask, allowed_zone)
-    refined_mask = cv2.morphologyEx(refined_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    refined_mask = cv2.morphologyEx(refined_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     refined_mask = cv2.morphologyEx(refined_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
     contours, _ = cv2.findContours(refined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     sam_target = None
     for c in sorted(contours, key=cv2.contourArea, reverse=True):
         area = cv2.contourArea(c)
-        if 350 < area < (roi_area * 0.65):
+        if 350 < area < (roi_area * 0.96):
             if cv2.pointPolygonTest(c, (float(seed_xy[0]), float(seed_xy[1])), False) >= 0:
                 sam_target = c
                 break
 
-    if sam_target is not None:
+    fb_contours, _ = cv2.findContours(fallback_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    valid_fb = [c for c in fb_contours if 350 < cv2.contourArea(c) < (roi_area * 0.96)]
+    fb_target = max(valid_fb, key=cv2.contourArea) if valid_fb else None
+
+    if sam_target is not None and fb_target is not None:
+        biggest = sam_target if cv2.contourArea(sam_target) >= (cv2.contourArea(fb_target) * 0.85) else fb_target
+    elif sam_target is not None:
         biggest = sam_target
+    elif fb_target is not None:
+        biggest = fb_target
     else:
-        fb_contours, _ = cv2.findContours(fallback_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        valid_fb = [c for c in fb_contours if 350 < cv2.contourArea(c) < (roi_area * 0.65)]
-        if not valid_fb:
-            return None
-        biggest = max(valid_fb, key=cv2.contourArea)
+        return None
 
     cnt_global = biggest + np.array([[[ROI_X1, ROI_Y1]]])
     rect = cv2.minAreaRect(cnt_global)
@@ -764,7 +775,7 @@ def console_listener():
     if cached_base_depth_m is None:
         calibrar_base()
     print("\n" + "=" * 55)
-    print(" DIMENSIONADOR MOBILESAM (ALTA PRECISIÓN) + ULTEGRA 2")
+    print(" DIMENSIONADOR MOBILESAM (CAJAS S/M/L/XL) + ULTEGRA 2")
     print(f" ROI Activo: ({ROI_X1}, {ROI_Y1}) -> ({ROI_X2}, {ROI_Y2})")
     print(f" Fotos guardadas en: {os.path.abspath(CAPTURES_DIR)}")
     print(" Presione [ENTER] para medir, pesar y guardar foto.")
@@ -825,7 +836,7 @@ def generate_frames():
 def index():
     return '''<html>
 <body style="background:#111;color:#fff;font-family:sans-serif;text-align:center;">
-    <h3>Dimensionador 3D (MobileSAM Alta Precisión) + Balanza Ultegra 2 (USB HID)</h3>
+    <h3>Dimensionador 3D (MobileSAM S/M/L/XL) + Balanza Ultegra 2 (USB HID)</h3>
     <div style="margin-bottom:12px;">
         <button id="btnManual" onclick="activarModoManual()" style="padding:10px 18px;font-size:15px;background:#e0a800;color:#000;font-weight:bold;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Calibrar Manualmente (Dibujar Zona y Fondo)</button>
         <button onclick="fetch('/calibrate', {method:'POST'}).then(r=>r.json()).then(d=>alert('Fondo y altura recalibrados en zona: ' + JSON.stringify(d.roi)))" style="padding:10px 18px;font-size:15px;background:#007bff;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Recalibrar Fondo Actual</button>
