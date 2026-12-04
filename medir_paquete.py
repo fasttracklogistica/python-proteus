@@ -14,11 +14,12 @@ import cv2
 from flask import Flask, Response, jsonify, send_from_directory, request
 
 app = Flask(__name__)
+app.json.sort_keys = False
 
 # --- CONFIGURACIÓN CÁMARA E IA ---
 MAX_DISTANCE_M = 2.2
 MIN_DISTANCE_M = 0.25
-AI_CONFIDENCE = 0.25
+AI_CONFIDENCE = 0.15
 MODEL_PATH = "./yolov5n.onnx"
 MODEL_URL = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5n.onnx"
 CAPTURES_DIR = "./capturas_paquetes"
@@ -32,8 +33,6 @@ ROI_X2, ROI_Y2 = 432, 422
 
 # --- CONFIGURACIÓN DE INTEGRACIÓN TMS ---
 TMS_API_TOKEN = os.getenv("TMS_API_TOKEN", "stLH7U7PkIOPyNV6BXPN9XQvwVIw9E6jNQ6y3tTX0GFWYzXFtgHLxlnhLkl4")
-
-
 
 # --- CONFIGURACIÓN BALANZA FAIRBANKS ULTEGRA 2 (USB HID) ---
 FAIRBANKS_VID = "00000B67"
@@ -216,6 +215,7 @@ def encode_file_base64(filepath):
         except Exception:
             return None
     return None
+
 
 def camera_worker():
     global latest_color_image, latest_depth_image
@@ -444,35 +444,39 @@ def medir_paquete_actual():
 
     if detected_items and status_code == "OK":
         item = detected_items[0]
-        payload = {
-            "status": "OK",
-            "largo_cm": item["largo_cm"],
-            "ancho_cm": item["ancho_cm"],
-            "alto_cm": item["alto_cm"],
-            "peso_kg": peso_kg,
-            "peso_lb": peso_lb,
-            "balanza_estado": estado_balanza,
-            "balanza_puerto": puerto_hid,
-            "foto_original": foto_orig,
-            "foto_medida": foto_med,
-            "timestamp": int(time.time())
-        }
+        largo_cm = item["largo_cm"]
+        ancho_cm = item["ancho_cm"]
+        alto_cm = item["alto_cm"]
+        mensaje = "Medición y pesaje completados correctamente"
         print(f"\n=======================================================")
-        print(f"[MEDICIÓN COMPLETA] {item['largo_cm']} x {item['ancho_cm']} x {item['alto_cm']} cm | Peso: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{estado_balanza}]")
+        print(f"[MEDICIÓN COMPLETA] {largo_cm} x {ancho_cm} x {alto_cm} cm | Peso: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{estado_balanza}]")
         print(f"=======================================================\n")
     else:
-        payload = {
-            "status": status_code,
-            "mensaje": alert_msg or "No se detectó caja sobre la Ultegra 2",
-            "peso_kg": peso_kg,
-            "peso_lb": peso_lb,
-            "balanza_estado": estado_balanza,
-            "balanza_puerto": puerto_hid,
-            "foto_original": foto_orig,
-            "foto_medida": foto_med,
-            "timestamp": int(time.time())
-        }
+        largo_cm = 0.0
+        ancho_cm = 0.0
+        alto_cm = 0.0
+        mensaje = alert_msg or "No se detectó caja sobre la Ultegra 2"
         print(f"\n[AVISO] Estado: {status_code} | Peso Ultegra 2: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{estado_balanza}]\n")
+
+    volumen_cm3 = round(largo_cm * ancho_cm * alto_cm, 2)
+    peso_volumetrico_kg = round(volumen_cm3 / 5000.0, 3)
+
+    payload = {
+        "status": status_code,
+        "mensaje": mensaje,
+        "largo_cm": largo_cm,
+        "ancho_cm": ancho_cm,
+        "alto_cm": alto_cm,
+        "volumen_cm3": volumen_cm3,
+        "peso_kg": peso_kg,
+        "peso_lb": peso_lb,
+        "peso_volumetrico_kg": peso_volumetrico_kg,
+        "balanza_estado": estado_balanza,
+        "balanza_puerto": puerto_hid,
+        "foto_original": foto_orig,
+        "foto_medida": foto_med,
+        "timestamp": int(time.time())
+    }
 
     with last_measurement_lock:
         last_measurement = detected_items
@@ -626,7 +630,12 @@ def tms_dimensionar_endpoint():
 
     # Ejecutar la medición y pesaje en tiempo real
     payload = medir_paquete_actual()
-    response_data = dict(payload)
+    response_data = {}
+
+    if guia_id:
+        response_data["guia_id"] = guia_id
+
+    response_data.update(payload)
 
     # Incorporar fotos en Base64 para el consumo directo del TMS
     if payload.get("foto_medida"):
@@ -634,18 +643,8 @@ def tms_dimensionar_endpoint():
     if payload.get("foto_original"):
         response_data["foto_original_base64"] = encode_file_base64(payload.get("foto_original"))
 
-    if guia_id:
-        response_data["guia_id"] = guia_id
-
-    # Cálculos derivados para logística
-    if response_data.get("status") == "OK":
-        largo = response_data.get("largo_cm", 0.0)
-        ancho = response_data.get("ancho_cm", 0.0)
-        alto = response_data.get("alto_cm", 0.0)
-        response_data["volumen_cm3"] = round(largo * ancho * alto, 2)
-        response_data["peso_volumetrico_kg"] = round((largo * ancho * alto) / 5000.0, 3)
-
     return jsonify(response_data)
+
 
 @app.route('/video')
 def video():
