@@ -1,6 +1,7 @@
 import sys
 import os
 import glob
+import base64
 import struct
 import select
 import threading
@@ -10,7 +11,7 @@ import urllib.request
 import pyrealsense2 as rs
 import numpy as np
 import cv2
-from flask import Flask, Response, jsonify, send_from_directory
+from flask import Flask, Response, jsonify, send_from_directory, request
 
 app = Flask(__name__)
 
@@ -28,6 +29,11 @@ os.makedirs(CAPTURES_DIR, exist_ok=True)
 # Zona de trabajo (ROI) sobre la plataforma 14x14" de la Ultegra 2
 ROI_X1, ROI_Y1 = 98, 65
 ROI_X2, ROI_Y2 = 432, 422
+
+# --- CONFIGURACIÓN DE INTEGRACIÓN TMS ---
+TMS_API_TOKEN = os.getenv("TMS_API_TOKEN", "stLH7U7PkIOPyNV6BXPN9XQvwVIw9E6jNQ6y3tTX0GFWYzXFtgHLxlnhLkl4")
+
+
 
 # --- CONFIGURACIÓN BALANZA FAIRBANKS ULTEGRA 2 (USB HID) ---
 FAIRBANKS_VID = "00000B67"
@@ -200,6 +206,16 @@ def calibrar_base():
         cached_base_depth_m = None
     return True
 
+
+def encode_file_base64(filepath):
+    """Convierte un archivo de imagen en string base64 para envío seguro en JSON."""
+    if filepath and os.path.exists(filepath):
+        try:
+            with open(filepath, "rb") as f:
+                return base64.b64encode(f.read()).decode("utf-8")
+        except Exception:
+            return None
+    return None
 
 def camera_worker():
     global latest_color_image, latest_depth_image
@@ -582,6 +598,54 @@ def scan_endpoint():
     payload = medir_paquete_actual()
     return jsonify(payload)
 
+
+@app.route('/api/tms/dimensionar', methods=['POST', 'GET'])
+def tms_dimensionar_endpoint():
+    """
+    Endpoint para disparar la medición desde el TMS.
+    Valida el token y devuelve el JSON con peso, dimensiones y fotos en Base64.
+    """
+    auth_header = request.headers.get('Authorization', '')
+    token = None
+    if auth_header.startswith("Bearer "):
+        token = auth_header.split(" ", 1)[1].strip()
+    elif auth_header:
+        token = auth_header.strip()
+
+    if not token:
+        token = request.headers.get('X-API-TOKEN') or request.args.get('token')
+
+    if token != TMS_API_TOKEN:
+        return jsonify({
+            "status": "ERROR_AUTH",
+            "message": "Token de autorización inválido o ausente para TMS"
+        }), 401
+
+    req_data = request.get_json(silent=True) or {}
+    guia_id = req_data.get('guia_id') or request.args.get('guia_id')
+
+    # Ejecutar la medición y pesaje en tiempo real
+    payload = medir_paquete_actual()
+    response_data = dict(payload)
+
+    # Incorporar fotos en Base64 para el consumo directo del TMS
+    if payload.get("foto_medida"):
+        response_data["foto_medida_base64"] = encode_file_base64(payload.get("foto_medida"))
+    if payload.get("foto_original"):
+        response_data["foto_original_base64"] = encode_file_base64(payload.get("foto_original"))
+
+    if guia_id:
+        response_data["guia_id"] = guia_id
+
+    # Cálculos derivados para logística
+    if response_data.get("status") == "OK":
+        largo = response_data.get("largo_cm", 0.0)
+        ancho = response_data.get("ancho_cm", 0.0)
+        alto = response_data.get("alto_cm", 0.0)
+        response_data["volumen_cm3"] = round(largo * ancho * alto, 2)
+        response_data["peso_volumetrico_kg"] = round((largo * ancho * alto) / 5000.0, 3)
+
+    return jsonify(response_data)
 
 @app.route('/video')
 def video():
