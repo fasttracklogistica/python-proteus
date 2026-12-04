@@ -1,5 +1,6 @@
 import sys
 import os
+import json
 import glob
 import base64
 import struct
@@ -11,25 +12,32 @@ import urllib.request
 import pyrealsense2 as rs
 import numpy as np
 import cv2
+import onnxruntime as ort
 from flask import Flask, Response, jsonify, send_from_directory, request
 
 app = Flask(__name__)
 app.json.sort_keys = False
 
-# --- CONFIGURACIÓN CÁMARA E IA ---
+# --- CONFIGURACIÓN CÁMARA E IA (MOBILESAM + GUARDIA YOLOv5n) ---
 MAX_DISTANCE_M = 2.2
 MIN_DISTANCE_M = 0.25
-AI_CONFIDENCE = 0.15
-MODEL_PATH = "./yolov5n.onnx"
-MODEL_URL = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5n.onnx"
-CAPTURES_DIR = "./capturas_paquetes"
+AI_CONFIDENCE = 0.35
 
-# Crear carpeta para guardar las fotos reales de los paquetes
+YOLO_PATH = "./yolov5n.onnx"
+YOLO_URL = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5n.onnx"
+
+SAM_ENCODER_PATH = "./mobile_sam_encoder.onnx"
+SAM_DECODER_PATH = "./mobile_sam_decoder.onnx"
+SAM_ENCODER_URL = "https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx"
+SAM_DECODER_URL = "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx"
+
+CAPTURES_DIR = "./capturas_paquetes"
+CALIBRATION_PATH = "./calibracion_base.json"
 os.makedirs(CAPTURES_DIR, exist_ok=True)
 
-# Zona de trabajo (ROI) sobre la plataforma 14x14" de la Ultegra 2
-ROI_X1, ROI_Y1 = 98, 65
-ROI_X2, ROI_Y2 = 432, 422
+# Coordenadas por defecto de la plataforma Ultegra 2 (640x480)
+ROI_X1, ROI_Y1 = 266, 174
+ROI_X2, ROI_Y2 = 415, 326
 
 # --- CONFIGURACIÓN DE INTEGRACIÓN TMS ---
 TMS_API_TOKEN = os.getenv("TMS_API_TOKEN", "stLH7U7PkIOPyNV6BXPN9XQvwVIw9E6jNQ6y3tTX0GFWYzXFtgHLxlnhLkl4")
@@ -37,6 +45,37 @@ TMS_API_TOKEN = os.getenv("TMS_API_TOKEN", "stLH7U7PkIOPyNV6BXPN9XQvwVIw9E6jNQ6y
 # --- CONFIGURACIÓN BALANZA FAIRBANKS ULTEGRA 2 (USB HID) ---
 FAIRBANKS_VID = "00000B67"
 FAIRBANKS_PID = "0000555E"
+
+
+def guardar_calibracion_disco(base_depth_m):
+    """Guarda la distancia base y las coordenadas ROI de la balanza en JSON."""
+    data = {
+        "base_depth_m": float(base_depth_m),
+        "fecha_calibracion": datetime.now().isoformat(),
+        "roi": [int(ROI_X1), int(ROI_Y1), int(ROI_X2), int(ROI_Y2)]
+    }
+    with open(CALIBRATION_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    print(f"[ARCHIVO GUARDADO] {CALIBRATION_PATH} -> ROI: {data['roi']} | Base: {base_depth_m:.3f} m")
+
+
+def cargar_calibracion_disco():
+    """Recupera la calibración y coordenadas ROI guardadas en disco."""
+    global ROI_X1, ROI_Y1, ROI_X2, ROI_Y2
+    if os.path.exists(CALIBRATION_PATH):
+        try:
+            with open(CALIBRATION_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                roi = data.get("roi")
+                if roi and len(roi) == 4:
+                    ROI_X1, ROI_Y1, ROI_X2, ROI_Y2 = map(int, roi)
+                val = data.get("base_depth_m")
+                if val is not None:
+                    print(f"[PERSISTENCIA] Calibración recuperada: {val:.3f} m | ROI: ({ROI_X1},{ROI_Y1})-({ROI_X2},{ROI_Y2})")
+                    return float(val)
+        except Exception as e:
+            print(f"[AVISO] No se pudo leer calibración previa: {e}")
+    return None
 
 
 def encontrar_hidraw_ultegra2():
@@ -117,17 +156,27 @@ def leer_peso_ultegra2(timeout_sec=0.8):
         return 0.0, 0.0, f"ERROR_{e}", dev_path
 
 
-# Descargar automáticamente YOLOv5n ONNX (7.5 MB) desde GitHub oficial si no existe
-if not os.path.exists(MODEL_PATH):
-    print("[IA] Descargando modelo ligero YOLOv5n ONNX (7.5 MB) desde GitHub...")
-    urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-    print("[IA] Modelo descargado correctamente.")
+# Descargar modelos si no existen
+if not os.path.exists(YOLO_PATH):
+    print("[IA] Descargando YOLOv5n (guardia de seguridad)...")
+    urllib.request.urlretrieve(YOLO_URL, YOLO_PATH)
 
-print("[IA] Cargando red neuronal YOLOv5n en OpenCV DNN (CPU)...")
-net = cv2.dnn.readNetFromONNX(MODEL_PATH)
-net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
-print("[IA] Red neuronal lista.")
+if not os.path.exists(SAM_ENCODER_PATH):
+    print("[IA] Descargando MobileSAM Encoder (15 MB)...")
+    urllib.request.urlretrieve(SAM_ENCODER_URL, SAM_ENCODER_PATH)
+
+if not os.path.exists(SAM_DECODER_PATH):
+    print("[IA] Descargando MobileSAM Decoder (16 MB)...")
+    urllib.request.urlretrieve(SAM_DECODER_URL, SAM_DECODER_PATH)
+
+print("[IA] Cargando MobileSAM + YOLOv5n en CPU...")
+yolo_net = cv2.dnn.readNetFromONNX(YOLO_PATH)
+yolo_net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+yolo_net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+
+sam_encoder = ort.InferenceSession(SAM_ENCODER_PATH, providers=["CPUExecutionProvider"])
+sam_decoder = ort.InferenceSession(SAM_DECODER_PATH, providers=["CPUExecutionProvider"])
+print("[IA] Modelos listos.")
 
 kg_init, lb_init, est_init, dev_init = leer_peso_ultegra2()
 if dev_init:
@@ -182,32 +231,112 @@ last_measurement_lock = threading.Lock()
 last_measurement = []
 last_alert_message = ""
 last_payload_json = {}
-cached_base_depth_m = None
+cached_base_depth_m = cargar_calibracion_disco()
 
 
 def pixel_to_3d(x, y, depth_m):
     return np.array(rs.rs2_deproject_pixel_to_point(intrinsics, [float(x), float(y)], float(depth_m)))
 
 
-def calibrar_base():
-    global cached_base_depth_m
+def ejecutar_mobilesam_en_imagen(img_bgr, pos_points, neg_points):
+    """Ejecuta MobileSAM ONNX sobre el recorte de la balanza."""
+    orig_h, orig_w = img_bgr.shape[:2]
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+
+    enc_inp = sam_encoder.get_inputs()[0]
+    enc_in_name = enc_inp.name
+    expected_rank = len(enc_inp.shape)
+
+    scale = 1024.0 / max(orig_h, orig_w)
+    new_w, new_h = int(round(orig_w * scale)), int(round(orig_h * scale))
+
+    if expected_rank == 3:
+        input_tensor = img_rgb.astype(np.float32)
+        pt_scale_x = 1.0
+        pt_scale_y = 1.0
+    else:
+        resized = cv2.resize(img_rgb, (new_w, new_h))
+        mean = np.array([123.675, 116.28, 103.53], dtype=np.float32)
+        std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
+        norm_img = (resized.astype(np.float32) - mean) / std
+        padded = np.zeros((1024, 1024, 3), dtype=np.float32)
+        padded[:new_h, :new_w, :] = norm_img
+        input_tensor = np.transpose(padded, (2, 0, 1))[None, ...]
+        pt_scale_x = scale
+        pt_scale_y = scale
+
+    image_embeddings = sam_encoder.run(None, {enc_in_name: input_tensor})[0]
+
+    coords = []
+    labels = []
+    for px, py in pos_points:
+        coords.append([px * pt_scale_x, py * pt_scale_y])
+        labels.append(1.0)
+    for nx, ny in neg_points:
+        coords.append([nx * pt_scale_x, ny * pt_scale_y])
+        labels.append(0.0)
+
+    point_coords = np.array([coords], dtype=np.float32)
+    point_labels = np.array([labels], dtype=np.float32)
+
+    dec_inputs = {
+        "image_embeddings": image_embeddings,
+        "point_coords": point_coords,
+        "point_labels": point_labels,
+        "mask_input": np.zeros((1, 1, 256, 256), dtype=np.float32),
+        "has_mask_input": np.zeros((1,), dtype=np.float32),
+        "orig_im_size": np.array([orig_h, orig_w], dtype=np.float32)
+    }
+
+    valid_names = {inp.name for inp in sam_decoder.get_inputs()}
+    filtered_inputs = {k: v for k, v in dec_inputs.items() if k in valid_names}
+
+    outputs = sam_decoder.run(None, filtered_inputs)
+    masks = outputs[0]
+    if masks.ndim == 4:
+        mask_2d = masks[0, 0] if masks.shape[1] == 1 else masks[0, np.argmax(outputs[1][0])]
+    elif masks.ndim == 3:
+        mask_2d = masks[0]
+    else:
+        mask_2d = masks
+
+    if mask_2d.shape != (orig_h, orig_w):
+        mask_2d = cv2.resize(mask_2d.astype(np.float32), (orig_w, orig_h))
+
+    binary_mask = (mask_2d > 0.0).astype(np.uint8) * 255
+    return cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+
+
+def calibrar_base(manual_roi=None):
+    """
+    Calibra la altura base 3D de la Ultegra 2 usando el rectángulo manual dibujado
+    (o el ROI actual) y guarda todo en calibracion_base.json.
+    """
+    global cached_base_depth_m, ROI_X1, ROI_Y1, ROI_X2, ROI_Y2
     with frame_lock:
         if latest_depth_image is None:
             return False
         depth_image = latest_depth_image.copy()
 
-    roi_depth = depth_image[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
+    if manual_roi is not None and len(manual_roi) == 4:
+        x1, y1, x2, y2 = map(int, manual_roi)
+        ROI_X1 = max(0, min(x1, x2))
+        ROI_Y1 = max(0, min(y1, y2))
+        ROI_X2 = min(639, max(x1, x2))
+        ROI_Y2 = min(479, max(y1, y2))
+
+    pad = 8 if (ROI_X2 - ROI_X1) > 30 and (ROI_Y2 - ROI_Y1) > 30 else 0
+    roi_depth = depth_image[ROI_Y1 + pad:ROI_Y2 - pad, ROI_X1 + pad:ROI_X2 - pad]
     valid_depths = roi_depth[(roi_depth > MIN_DISTANCE_M) & (roi_depth < MAX_DISTANCE_M)]
-    if len(valid_depths) > 40:
+    if len(valid_depths) > 20:
         cached_base_depth_m = float(np.median(valid_depths))
-        print(f"[CALIBRACIÓN 3D OK] Distancia base Ultegra 2: {cached_base_depth_m:.3f} m")
-    else:
-        cached_base_depth_m = None
-    return True
+        guardar_calibracion_disco(cached_base_depth_m)
+        print(f"[CALIBRACIÓN MANUAL OK] ROI: ({ROI_X1}, {ROI_Y1}) -> ({ROI_X2}, {ROI_Y2}) | Base: {cached_base_depth_m:.3f} m")
+        return True
+    return False
 
 
 def encode_file_base64(filepath):
-    """Convierte un archivo de imagen en string base64 para envío seguro en JSON."""
     if filepath and os.path.exists(filepath):
         try:
             with open(filepath, "rb") as f:
@@ -244,57 +373,142 @@ def camera_worker():
             time.sleep(0.01)
 
 
-def detectar_objetos_onnx(roi_bgr):
-    orig_h, orig_w = roi_bgr.shape[:2]
+def detectar_mano_yolo(roi_bgr):
+    """Usa YOLOv5n exclusivamente para detectar si metieron una mano/brazo (class_id 0)."""
     img_resized = cv2.resize(roi_bgr, (640, 640))
     blob = cv2.dnn.blobFromImage(img_resized, 1 / 255.0, (640, 640), swapRB=True, crop=False)
-    net.setInput(blob)
-    outputs = net.forward()
+    yolo_net.setInput(blob)
+    outputs = yolo_net.forward()
 
     predictions = np.squeeze(outputs)
-    obj_conf = predictions[:, 4]
-    predictions = predictions[obj_conf > AI_CONFIDENCE]
-
+    predictions = predictions[predictions[:, 4] > AI_CONFIDENCE]
     if len(predictions) == 0:
-        return []
+        return False
 
     class_scores = predictions[:, 5:]
     class_ids = np.argmax(class_scores, axis=1)
     scores = predictions[:, 4] * np.max(class_scores, axis=1)
+    return bool(np.any((class_ids == 0) & (scores > AI_CONFIDENCE)))
 
-    keep = scores > AI_CONFIDENCE
-    predictions = predictions[keep]
-    class_ids = class_ids[keep]
-    scores = scores[keep]
 
-    boxes = []
-    confidences = []
-    scale_x = orig_w / 640.0
-    scale_y = orig_h / 640.0
+def limpiar_bordes_roi(mask, margen=8):
+    """Elimina cualquier detección pegada al borde exterior del rectángulo amarillo (marco blanco de la balanza)."""
+    h, w = mask.shape[:2]
+    m = min(margen, h // 6, w // 6)
+    mask[:m, :] = 0
+    mask[h - m:, :] = 0
+    mask[:, :m] = 0
+    mask[:, w - m:] = 0
+    return mask
 
-    for pred, score in zip(predictions, scores):
-        cx, cy, w, h = pred[:4]
-        x1 = int((cx - w / 2) * scale_x)
-        y1 = int((cy - h / 2) * scale_y)
-        bw = int(w * scale_x)
-        bh = int(h * scale_y)
-        boxes.append([x1, y1, bw, bh])
-        confidences.append(float(score))
 
-    indices = cv2.dnn.NMSBoxes(boxes, confidences, AI_CONFIDENCE, 0.45)
-    detections = []
-    if len(indices) > 0:
-        for i in indices.flatten():
-            detections.append({
-                "box": boxes[i],
-                "class_id": int(class_ids[i]),
-                "score": confidences[i]
-            })
-    return detections
+def encontrar_semilla_y_fondo_3d(roi_bgr, roi_depth):
+    """
+    Localiza el centro real del paquete dentro de la plataforma Ultegra 2
+    combinando elevación 3D y contraste de color respecto a la goma oscura de la balanza.
+    """
+    h, w = roi_bgr.shape[:2]
+    valid_mask = (roi_depth > MIN_DISTANCE_M) & (roi_depth < MAX_DISTANCE_M)
+
+    lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
+    m = max(6, min(12, h // 8, w // 8))
+    sample_pts = np.vstack([
+        lab[3:m, 3:w-3].reshape(-1, 3),
+        lab[h-m:h-3, 3:w-3].reshape(-1, 3),
+        lab[3:h-3, 3:m].reshape(-1, 3),
+        lab[3:h-3, w-m:w-3].reshape(-1, 3)
+    ])
+    bg_color = np.median(sample_pts, axis=0)
+    diff = np.linalg.norm(lab.astype(np.float32) - bg_color.astype(np.float32), axis=2)
+    _, vis_mask = cv2.threshold(diff.astype(np.uint8), 22, 255, cv2.THRESH_BINARY)
+    vis_mask = limpiar_bordes_roi(vis_mask, margen=8)
+    vis_mask = cv2.morphologyEx(vis_mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    vis_mask = cv2.morphologyEx(vis_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    elev_mask = np.zeros((h, w), dtype=np.uint8)
+    if np.count_nonzero(valid_mask) >= 30 and cached_base_depth_m is not None:
+        elevated = ((cached_base_depth_m - roi_depth) > 0.010) & valid_mask
+        elev_mask = limpiar_bordes_roi((elevated.astype(np.uint8)) * 255, margen=8)
+        elev_mask = cv2.morphologyEx(elev_mask, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
+        elev_mask = cv2.morphologyEx(elev_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    combined_mask = cv2.bitwise_or(vis_mask, elev_mask)
+    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+
+    contours, _ = cv2.findContours(combined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    valid_cnts = [c for c in contours if cv2.contourArea(c) > 400]
+
+    if not valid_cnts:
+        return None, [], 0, combined_mask
+
+    roi_cx, roi_cy = w / 2.0, h / 2.0
+
+    def score_contorno(c):
+        area = cv2.contourArea(c)
+        M_c = cv2.moments(c)
+        if M_c["m00"] == 0:
+            return area
+        cx_c = M_c["m10"] / M_c["m00"]
+        cy_c = M_c["m01"] / M_c["m00"]
+        dist = np.hypot(cx_c - roi_cx, cy_c - roi_cy)
+        return area / (1.0 + (dist / 40.0))
+
+    biggest = max(valid_cnts, key=score_contorno)
+    max_area = cv2.contourArea(biggest)
+    real_packages = [c for c in valid_cnts if cv2.contourArea(c) >= (max_area * 0.30)]
+
+    M = cv2.moments(biggest)
+    if M["m00"] == 0:
+        return None, [], 0, combined_mask
+
+    cx = int(M["m10"] / M["m00"])
+    cy = int(M["m01"] / M["m00"])
+
+    neg_y, neg_x = np.where(combined_mask == 0)
+    neg_points = []
+    if len(neg_x) >= 4:
+        idxs = np.linspace(0, len(neg_x) - 1, 4, dtype=int)
+        for idx in idxs:
+            neg_points.append((int(neg_x[idx]), int(neg_y[idx])))
+
+    return (cx, cy), neg_points, len(real_packages), combined_mask
+
+
+def segmentar_paquete_mobilesam(roi_bgr, seed_xy, neg_points, fallback_mask):
+    """Segmenta el paquete completo con MobileSAM y devuelve su rectángulo exterior rotado."""
+    orig_h, orig_w = roi_bgr.shape[:2]
+    binary_mask = ejecutar_mobilesam_en_imagen(roi_bgr, [seed_xy], neg_points)
+    binary_mask = limpiar_bordes_roi(binary_mask, margen=6)
+
+    contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    roi_area = orig_h * orig_w
+
+    sam_target = None
+    for c in sorted(contours, key=cv2.contourArea, reverse=True):
+        area = cv2.contourArea(c)
+        if 350 < area < (roi_area * 0.85):
+            if cv2.pointPolygonTest(c, (float(seed_xy[0]), float(seed_xy[1])), False) >= 0:
+                sam_target = c
+                break
+
+    fb_contours, _ = cv2.findContours(fallback_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    fb_target = max(fb_contours, key=cv2.contourArea) if fb_contours else None
+
+    if sam_target is not None and fb_target is not None:
+        biggest = sam_target if cv2.contourArea(sam_target) >= (cv2.contourArea(fb_target) * 0.85) else fb_target
+    elif sam_target is not None:
+        biggest = sam_target
+    elif fb_target is not None and cv2.contourArea(fb_target) >= 350:
+        biggest = fb_target
+    else:
+        return None
+
+    cnt_global = biggest + np.array([[[ROI_X1, ROI_Y1]]])
+    rect = cv2.minAreaRect(cnt_global)
+    return np.int32(cv2.boxPoints(rect))
 
 
 def guardar_evidencia_fotografica(color_original, detected_items, alert_msg, status_code, peso_kg):
-    """Guarda la foto original limpia y la foto con medidas dibujadas en ./capturas_paquetes."""
     timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
 
     if detected_items and status_code == "OK":
@@ -306,27 +520,32 @@ def guardar_evidencia_fotografica(color_original, detected_items, alert_msg, sta
     path_original = os.path.join(CAPTURES_DIR, f"{base_name}_original.jpg")
     path_medida = os.path.join(CAPTURES_DIR, f"{base_name}_medida.jpg")
 
-    # 1. Guardar foto limpia original sin ninguna marca encima
     cv2.imwrite(path_original, color_original)
 
-    # 2. Dibujar anotaciones sobre una copia y guardar foto de verificación
     annotated = color_original.copy()
     cv2.rectangle(annotated, (ROI_X1, ROI_Y1), (ROI_X2, ROI_Y2), (0, 255, 255), 2)
 
+    top_offset = 10
     if alert_msg:
-        cv2.rectangle(annotated, (15, 10), (625, 45), (0, 0, 200), -1)
-        cv2.putText(annotated, alert_msg, (25, 35),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.rectangle(annotated, (10, 10), (630, 42), (0, 0, 200), -1)
+        cv2.putText(annotated, alert_msg, (18, 32),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.60, (255, 255, 255), 2, cv2.LINE_AA)
+        top_offset = 48
 
     if detected_items:
         color_box = (0, 0, 255) if len(detected_items) > 1 else (0, 255, 0)
-        for item in detected_items:
+        for idx, item in enumerate(detected_items):
             cv2.drawContours(annotated, [item["box"]], 0, color_box, 3)
             cx, cy = item["center"]
             cv2.circle(annotated, (cx, cy), 4, (0, 0, 255), -1)
-            cv2.rectangle(annotated, (max(5, cx - 145), max(5, cy - 22)), (cx + 150, cy + 5), (0, 0, 0), -1)
-            cv2.putText(annotated, item["label"], (max(10, cx - 140), max(30, cy)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.58, color_box, 2, cv2.LINE_AA)
+
+            # Cartel fijo en la esquina superior izquierda (no tapa la caja ni la balanza)
+            y_box = top_offset + (idx * 34)
+            (tw, th), _ = cv2.getTextSize(item["label"], cv2.FONT_HERSHEY_SIMPLEX, 0.62, 2)
+            cv2.rectangle(annotated, (10, y_box), (22 + tw, y_box + th + 12), (0, 0, 0), -1)
+            cv2.rectangle(annotated, (10, y_box), (22 + tw, y_box + th + 12), color_box, 1)
+            cv2.putText(annotated, item["label"], (16, y_box + th + 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.62, color_box, 2, cv2.LINE_AA)
 
     cv2.imwrite(path_medida, annotated)
     print(f"[FOTO GUARDADA] Original: {path_original} | Medida: {path_medida}")
@@ -334,7 +553,6 @@ def guardar_evidencia_fotografica(color_original, detected_items, alert_msg, sta
 
 
 def medir_paquete_actual():
-    """Captura dimensiones 3D con IA + peso USB HID + guarda fotos de evidencia."""
     global last_measurement, last_alert_message, last_payload_json
     with frame_lock:
         if latest_color_image is None or latest_depth_image is None:
@@ -343,93 +561,71 @@ def medir_paquete_actual():
         color_image = latest_color_image.copy()
         depth_image = latest_depth_image.copy()
 
-    # 1. Leer peso HID de la Ultegra 2
     peso_kg, peso_lb, estado_balanza, puerto_hid = leer_peso_ultegra2()
 
-    # 2. Detectar paquete con IA
     roi_crop = color_image[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
-    detections = detectar_objetos_onnx(roi_crop)
+    roi_depth = depth_image[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
+    hand_detected = detectar_mano_yolo(roi_crop)
+    seed_xy, neg_points, num_bultos, fallback_mask = encontrar_semilla_y_fondo_3d(roi_crop, roi_depth)
 
     detected_items = []
-    hand_detected = False
+    if not hand_detected and seed_xy is not None:
+        box_pts = segmentar_paquete_mobilesam(roi_crop, seed_xy, neg_points, fallback_mask)
+        if box_pts is not None:
+            mask_poly = np.zeros(depth_image.shape, dtype=np.uint8)
+            cv2.fillPoly(mask_poly, [box_pts], 255)
+            obj_depths = depth_image[(mask_poly == 255) & (depth_image > MIN_DISTANCE_M) & (depth_image < MAX_DISTANCE_M)]
 
-    for det in detections:
-        if det["class_id"] == 0:
-            hand_detected = True
-            continue
+            if len(obj_depths) > 10:
+                top_distance_m = float(np.percentile(obj_depths, 25))
+            elif cached_base_depth_m is not None:
+                top_distance_m = cached_base_depth_m - 0.05
+            else:
+                top_distance_m = 1.0
 
-        x, y, bw, bh = det["box"]
-        x1 = max(ROI_X1, ROI_X1 + x)
-        y1 = max(ROI_Y1, ROI_Y1 + y)
-        x2 = min(ROI_X2, ROI_X1 + x + bw)
-        y2 = min(ROI_Y2, ROI_Y1 + y + bh)
+            if cached_base_depth_m is not None:
+                base_m = cached_base_depth_m
+            else:
+                x_min, y_min = np.min(box_pts, axis=0)
+                x_max, y_max = np.max(box_pts, axis=0)
+                pad = 25
+                bx1, by1 = max(ROI_X1, x_min - pad), max(ROI_Y1, y_min - pad)
+                bx2, by2 = min(ROI_X2, x_max + pad), min(ROI_Y2, y_max + pad)
+                outer_mask = np.zeros(depth_image.shape, dtype=np.uint8)
+                outer_mask[by1:by2, bx1:bx2] = 255
+                outer_mask[mask_poly == 255] = 0
+                ring_depths = depth_image[(outer_mask == 255) & (depth_image > MIN_DISTANCE_M) & (depth_image < MAX_DISTANCE_M)]
+                base_m = float(np.median(ring_depths)) if len(ring_depths) > 20 else top_distance_m
 
-        if (x2 - x1) < 15 or (y2 - y1) < 15:
-            continue
+            alto_cm = round(max(0.5, (base_m - top_distance_m) * 100.0), 1)
 
-        sub_roi = roi_crop[max(0, y):min(roi_crop.shape[0], y + bh), max(0, x):min(roi_crop.shape[1], x + bw)]
-        gray = cv2.cvtColor(sub_roi, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 35, 110)
-        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            pts_3d = [pixel_to_3d(pt[0], pt[1], top_distance_m) for pt in box_pts]
+            side_1_cm = np.linalg.norm(pts_3d[0] - pts_3d[1]) * 100.0
+            side_2_cm = np.linalg.norm(pts_3d[1] - pts_3d[2]) * 100.0
 
-        if contours and cv2.contourArea(max(contours, key=cv2.contourArea)) > 150:
-            cnt = max(contours, key=cv2.contourArea)
-            cnt_global = cnt + np.array([[[x1, y1]]])
-            rect = cv2.minAreaRect(cnt_global)
-            box_pts = np.int32(cv2.boxPoints(rect))
-        else:
-            box_pts = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.int32)
+            largo_cm = round(max(side_1_cm, side_2_cm), 1)
+            ancho_cm = round(min(side_1_cm, side_2_cm), 1)
 
-        obj_depths = depth_image[y1:y2, x1:x2]
-        valid_obj = obj_depths[(obj_depths > MIN_DISTANCE_M) & (obj_depths < MAX_DISTANCE_M)]
+            cx = int(np.mean(box_pts[:, 0]))
+            cy = int(np.mean(box_pts[:, 1]))
+            label = f"{largo_cm:.1f}x{ancho_cm:.1f}x{alto_cm:.1f}cm | {peso_kg:.3f}kg"
 
-        if len(valid_obj) > 10:
-            top_distance_m = float(np.median(valid_obj))
-        elif cached_base_depth_m is not None:
-            top_distance_m = cached_base_depth_m - 0.05
-        else:
-            top_distance_m = 1.0
-
-        if cached_base_depth_m is not None:
-            base_m = cached_base_depth_m
-        else:
-            pad = 25
-            bx1, by1 = max(ROI_X1, x1 - pad), max(ROI_Y1, y1 - pad)
-            bx2, by2 = min(ROI_X2, x2 + pad), min(ROI_Y2, y2 + pad)
-            outer_mask = np.zeros(depth_image.shape, dtype=np.uint8)
-            outer_mask[by1:by2, bx1:bx2] = 255
-            outer_mask[y1:y2, x1:x2] = 0
-            ring_depths = depth_image[(outer_mask == 255) & (depth_image > MIN_DISTANCE_M) & (depth_image < MAX_DISTANCE_M)]
-            base_m = float(np.median(ring_depths)) if len(ring_depths) > 20 else top_distance_m
-
-        alto_cm = round(max(0.5, (base_m - top_distance_m) * 100.0), 1)
-
-        pts_3d = [pixel_to_3d(pt[0], pt[1], top_distance_m) for pt in box_pts]
-        side_1_cm = np.linalg.norm(pts_3d[0] - pts_3d[1]) * 100.0
-        side_2_cm = np.linalg.norm(pts_3d[1] - pts_3d[2]) * 100.0
-
-        largo_cm = round(max(side_1_cm, side_2_cm), 1)
-        ancho_cm = round(min(side_1_cm, side_2_cm), 1)
-
-        cx, cy = int((x1 + x2) / 2), int((y1 + y2) / 2)
-        label = f"{largo_cm:.1f}x{ancho_cm:.1f}x{alto_cm:.1f}cm | {peso_kg:.3f}kg"
-
-        detected_items.append({
-            "box": box_pts,
-            "label": label,
-            "center": (cx, cy),
-            "largo_cm": largo_cm,
-            "ancho_cm": ancho_cm,
-            "alto_cm": alto_cm
-        })
+            detected_items.append({
+                "box": box_pts,
+                "label": label,
+                "center": (cx, cy),
+                "largo_cm": largo_cm,
+                "ancho_cm": ancho_cm,
+                "alto_cm": alto_cm
+            })
 
     alert_msg = ""
     status_code = "OK"
     if hand_detected:
         alert_msg = "ALERTA IA: Mano/Brazo detectado en la Ultegra 2"
         status_code = "ERROR_MANO"
-    elif len(detected_items) > 1:
-        alert_msg = f"ALERTA IA: {len(detected_items)} paquetes detectados juntos"
+    elif num_bultos > 1:
+        alert_msg = f"ALERTA IA: {num_bultos} paquetes detectados juntos"
         status_code = "ERROR_MULTIPLES_CAJAS"
     elif estado_balanza == "EN_MOVIMIENTO":
         alert_msg = "ALERTA BALANZA: Peso estabilizando, espere..."
@@ -437,19 +633,18 @@ def medir_paquete_actual():
     elif not detected_items:
         status_code = "SIN_PAQUETE"
 
-    # Guardar ambas fotos (original limpia y anotada)
     foto_orig, foto_med = guardar_evidencia_fotografica(
         color_image, detected_items, alert_msg, status_code, peso_kg
     )
 
-    if detected_items and status_code == "OK":
+    if detected_items:
         item = detected_items[0]
         largo_cm = item["largo_cm"]
         ancho_cm = item["ancho_cm"]
         alto_cm = item["alto_cm"]
-        mensaje = "Medición y pesaje completados correctamente"
+        mensaje = alert_msg if alert_msg else "Medición y pesaje completados correctamente"
         print(f"\n=======================================================")
-        print(f"[MEDICIÓN COMPLETA] {largo_cm} x {ancho_cm} x {alto_cm} cm | Peso: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{estado_balanza}]")
+        print(f"[MEDICIÓN COMPLETA] {largo_cm} x {ancho_cm} x {alto_cm} cm | Peso: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{status_code}]")
         print(f"=======================================================\n")
     else:
         largo_cm = 0.0
@@ -488,9 +683,11 @@ def medir_paquete_actual():
 
 def console_listener():
     time.sleep(1.5)
-    calibrar_base()
+    if cached_base_depth_m is None:
+        calibrar_base()
     print("\n" + "=" * 55)
-    print(" DIMENSIONADOR + BALANZA ULTEGRA 2 HID LISTO")
+    print(" DIMENSIONADOR MOBILESAM + ULTEGRA 2 HID LISTO")
+    print(f" ROI Activo: ({ROI_X1}, {ROI_Y1}) -> ({ROI_X2}, {ROI_Y2})")
     print(f" Fotos guardadas en: {os.path.abspath(CAPTURES_DIR)}")
     print(" Presione [ENTER] para medir, pesar y guardar foto.")
     print("=" * 55 + "\n")
@@ -516,22 +713,29 @@ def generate_frames():
 
         cv2.rectangle(output, (ROI_X1, ROI_Y1), (ROI_X2, ROI_Y2), (0, 255, 255), 2)
 
+        top_offset = 10
         if alert_msg:
-            cv2.rectangle(output, (15, 10), (625, 45), (0, 0, 200), -1)
-            cv2.putText(output, alert_msg, (25, 35),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.rectangle(output, (10, 10), (630, 42), (0, 0, 200), -1)
+            cv2.putText(output, alert_msg, (18, 32),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.60, (255, 255, 255), 2, cv2.LINE_AA)
+            top_offset = 48
 
         if boxes_to_draw:
             color_box = (0, 0, 255) if len(boxes_to_draw) > 1 else (0, 255, 0)
-            for item in boxes_to_draw:
+            for idx, item in enumerate(boxes_to_draw):
                 cv2.drawContours(output, [item["box"]], 0, color_box, 3)
                 cx, cy = item["center"]
                 cv2.circle(output, (cx, cy), 4, (0, 0, 255), -1)
-                cv2.rectangle(output, (max(5, cx - 145), max(5, cy - 22)), (cx + 150, cy + 5), (0, 0, 0), -1)
-                cv2.putText(output, item["label"], (max(10, cx - 140), max(30, cy)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.58, color_box, 2, cv2.LINE_AA)
+
+                # Cartel fijo en la esquina superior izquierda (no tapa la caja ni la balanza)
+                y_box = top_offset + (idx * 34)
+                (tw, th), _ = cv2.getTextSize(item["label"], cv2.FONT_HERSHEY_SIMPLEX, 0.62, 2)
+                cv2.rectangle(output, (10, y_box), (22 + tw, y_box + th + 12), (0, 0, 0), -1)
+                cv2.rectangle(output, (10, y_box), (22 + tw, y_box + th + 12), color_box, 1)
+                cv2.putText(output, item["label"], (16, y_box + th + 5),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.62, color_box, 2, cv2.LINE_AA)
         elif not alert_msg:
-            cv2.putText(output, "Coloque caja en Ultegra 2 y presione [ENTER]", (20, 35),
+            cv2.putText(output, "Coloque caja en Ultegra 2 y presione [ENTER]", (14, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
 
         _, buffer = cv2.imencode('.jpg', output)
@@ -544,15 +748,106 @@ def generate_frames():
 def index():
     return '''<html>
 <body style="background:#111;color:#fff;font-family:sans-serif;text-align:center;">
-    <h3>Dimensionador 3D + Balanza Ultegra 2 (USB HID)</h3>
-    <button onclick="fetch('/calibrate', {method:'POST'})" style="padding:10px 18px;font-size:15px;background:#007bff;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Calibrar Altura Base</button>
-    <button onclick="fetch('/scan', {method:'POST'})" style="padding:10px 22px;font-size:15px;background:#28a745;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Medir + Pesar + Guardar Foto [ENTER]</button>
-    <button onclick="fetch('/test-balanza').then(r=>r.json()).then(d=>alert(JSON.stringify(d, null, 2)))" style="padding:10px 18px;font-size:15px;background:#6c757d;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:10px;margin-bottom:12px;">Probar Balanza HID</button>
-    <a href="/fotos" target="_blank" style="padding:10px 18px;font-size:15px;background:#fd7e14;color:#fff;text-decoration:none;border-radius:4px;display:inline-block;margin-bottom:12px;">Ver Fotos Guardadas</a><br/>
-    <img src="/video" style="max-width:100%;border:2px solid #333;"/>
+    <h3>Dimensionador 3D (MobileSAM) + Balanza Ultegra 2 (USB HID)</h3>
+    <div style="margin-bottom:12px;">
+        <button id="btnManual" onclick="activarModoManual()" style="padding:10px 18px;font-size:15px;background:#e0a800;color:#000;font-weight:bold;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Calibrar Manualmente (Dibujar Rectángulo)</button>
+        <button onclick="fetch('/calibrate', {method:'POST'}).then(r=>r.json()).then(d=>alert('Altura base calibrada: ' + JSON.stringify(d.roi)))" style="padding:10px 18px;font-size:15px;background:#007bff;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Calibrar Solo Altura</button>
+        <button onclick="fetch('/scan', {method:'POST'})" style="padding:10px 22px;font-size:15px;background:#28a745;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Medir + Pesar + Foto [ENTER]</button>
+        <button onclick="fetch('/test-balanza').then(r=>r.json()).then(d=>alert(JSON.stringify(d, null, 2)))" style="padding:10px 18px;font-size:15px;background:#6c757d;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Probar Balanza HID</button>
+        <a href="/fotos" target="_blank" style="padding:10px 18px;font-size:15px;background:#fd7e14;color:#fff;text-decoration:none;border-radius:4px;display:inline-block;">Ver Fotos Guardadas</a>
+    </div>
+    <p id="instruccionManual" style="display:none;color:#ffd700;font-weight:bold;font-size:15px;margin:6px 0;">
+        MODO CALIBRACIÓN MANUAL ACTIVO: Haz clic en una esquina de la plataforma de la balanza y arrastra hasta la esquina opuesta.
+    </p>
+    <div style="position:relative;display:inline-block;">
+        <img id="stream" src="/video" draggable="false" style="max-width:100%;border:2px solid #333;user-select:none;"/>
+        <canvas id="overlayCanvas" width="640" height="480" style="position:absolute;top:0;left:0;width:100%;height:100%;display:none;cursor:crosshair;"></canvas>
+    </div>
     <script>
+        let modoManual = false;
+        let dibujando = false;
+        let startX = 0, startY = 0;
+
+        const canvas = document.getElementById('overlayCanvas');
+        const ctx = canvas.getContext('2d');
+        const instruccion = document.getElementById('instruccionManual');
+        const btnManual = document.getElementById('btnManual');
+
+        function activarModoManual() {
+            modoManual = !modoManual;
+            if (modoManual) {
+                canvas.style.display = 'block';
+                instruccion.style.display = 'block';
+                btnManual.innerText = 'Cancelar Selección Manual';
+                btnManual.style.background = '#dc3545';
+                btnManual.style.color = '#fff';
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+            } else {
+                canvas.style.display = 'none';
+                instruccion.style.display = 'none';
+                btnManual.innerText = 'Calibrar Manualmente (Dibujar Rectángulo)';
+                btnManual.style.background = '#e0a800';
+                btnManual.style.color = '#000';
+            }
+        }
+
+        function getCoords(e) {
+            const rect = canvas.getBoundingClientRect();
+            return {
+                x: Math.round((e.clientX - rect.left) * (640 / rect.width)),
+                y: Math.round((e.clientY - rect.top) * (480 / rect.height))
+            };
+        }
+
+        canvas.addEventListener('mousedown', (e) => {
+            if (!modoManual) return;
+            dibujando = true;
+            const pos = getCoords(e);
+            startX = pos.x;
+            startY = pos.y;
+        });
+
+        canvas.addEventListener('mousemove', (e) => {
+            if (!dibujando) return;
+            const pos = getCoords(e);
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.strokeStyle = '#00ff00';
+            ctx.lineWidth = 3;
+            ctx.strokeRect(startX, startY, pos.x - startX, pos.y - startY);
+        });
+
+        canvas.addEventListener('mouseup', (e) => {
+            if (!dibujando) return;
+            dibujando = false;
+            const pos = getCoords(e);
+            const x1 = Math.min(startX, pos.x);
+            const y1 = Math.min(startY, pos.y);
+            const x2 = Math.max(startX, pos.x);
+            const y2 = Math.max(startY, pos.y);
+
+            if ((x2 - x1) < 20 || (y2 - y1) < 20) {
+                alert('El rectángulo es muy pequeño. Arrastra cubriendo toda la plataforma de la balanza.');
+                return;
+            }
+
+            fetch('/calibrate', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({roi: [x1, y1, x2, y2]})
+            })
+            .then(r => r.json())
+            .then(d => {
+                activarModoManual();
+                if (d.status === 'ok') {
+                    alert('¡Guardado en calibracion_base.json!\\nRectángulo: [' + d.roi.join(', ') + ']\\nDistancia base: ' + d.base_depth_m.toFixed(3) + ' m');
+                } else {
+                    alert('Error al calibrar profundidad 3D. Verifica que la cámara vea la balanza.');
+                }
+            });
+        });
+
         document.addEventListener('keydown', function(e) {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !modoManual) {
                 fetch('/scan', {method: 'POST'});
             }
         });
@@ -563,7 +858,6 @@ def index():
 
 @app.route('/fotos')
 def listar_fotos():
-    """Galería rápida en el navegador para revisar las fotos reales guardadas."""
     archivos = sorted(os.listdir(CAPTURES_DIR), reverse=True)
     html = '<html><body style="background:#111;color:#fff;font-family:sans-serif;padding:20px;">'
     html += '<h2>Fotos Guardadas de Paquetes</h2><div style="display:flex;flex-wrap:wrap;gap:16px;">'
@@ -593,8 +887,14 @@ def test_balanza_endpoint():
 
 @app.route('/calibrate', methods=['POST', 'GET'])
 def calibrate_endpoint():
-    ok = calibrar_base()
-    return jsonify({"status": "ok" if ok else "error"})
+    req_data = request.get_json(silent=True) or {}
+    manual_roi = req_data.get('roi')
+    ok = calibrar_base(manual_roi=manual_roi)
+    return jsonify({
+        "status": "ok" if ok else "error",
+        "roi": [ROI_X1, ROI_Y1, ROI_X2, ROI_Y2],
+        "base_depth_m": cached_base_depth_m
+    })
 
 
 @app.route('/scan', methods=['POST', 'GET'])
@@ -605,10 +905,6 @@ def scan_endpoint():
 
 @app.route('/api/tms/dimensionar', methods=['POST', 'GET'])
 def tms_dimensionar_endpoint():
-    """
-    Endpoint para disparar la medición desde el TMS.
-    Valida el token y devuelve el JSON con peso, dimensiones y fotos en Base64.
-    """
     auth_header = request.headers.get('Authorization', '')
     token = None
     if auth_header.startswith("Bearer "):
@@ -628,7 +924,6 @@ def tms_dimensionar_endpoint():
     req_data = request.get_json(silent=True) or {}
     guia_id = req_data.get('guia_id') or request.args.get('guia_id')
 
-    # Ejecutar la medición y pesaje en tiempo real
     payload = medir_paquete_actual()
     response_data = {}
 
@@ -637,7 +932,6 @@ def tms_dimensionar_endpoint():
 
     response_data.update(payload)
 
-    # Incorporar fotos en Base64 para el consumo directo del TMS
     if payload.get("foto_medida"):
         response_data["foto_medida_base64"] = encode_file_base64(payload.get("foto_medida"))
     if payload.get("foto_original"):
