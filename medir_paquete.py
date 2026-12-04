@@ -33,11 +33,13 @@ SAM_DECODER_URL = "https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_d
 
 CAPTURES_DIR = "./capturas_paquetes"
 CALIBRATION_PATH = "./calibracion_base.json"
+REF_COLOR_PATH = "./calibracion_fondo.png"
+REF_DEPTH_PATH = "./calibracion_profundidad.npy"
 os.makedirs(CAPTURES_DIR, exist_ok=True)
 
-# Coordenadas por defecto de la plataforma Ultegra 2 (640x480)
-ROI_X1, ROI_Y1 = 266, 174
-ROI_X2, ROI_Y2 = 415, 326
+# Coordenadas por defecto de la zona de trabajo (640x480)
+ROI_X1, ROI_Y1 = 220, 140
+ROI_X2, ROI_Y2 = 460, 360
 
 # --- CONFIGURACIÓN DE INTEGRACIÓN TMS ---
 TMS_API_TOKEN = os.getenv("TMS_API_TOKEN", "stLH7U7PkIOPyNV6BXPN9XQvwVIw9E6jNQ6y3tTX0GFWYzXFtgHLxlnhLkl4")
@@ -46,9 +48,19 @@ TMS_API_TOKEN = os.getenv("TMS_API_TOKEN", "stLH7U7PkIOPyNV6BXPN9XQvwVIw9E6jNQ6y
 FAIRBANKS_VID = "00000B67"
 FAIRBANKS_PID = "0000555E"
 
+ref_color_full = None
+ref_depth_full = None
 
-def guardar_calibracion_disco(base_depth_m):
-    """Guarda la distancia base y las coordenadas ROI de la balanza en JSON."""
+
+def guardar_calibracion_disco(base_depth_m, color_img, depth_img):
+    """Guarda el rectángulo ROI, la altura del plato de la balanza, el fondo RGB y la profundidad 3D."""
+    global ref_color_full, ref_depth_full
+    ref_color_full = color_img.copy()
+    ref_depth_full = depth_img.copy()
+
+    cv2.imwrite(REF_COLOR_PATH, ref_color_full)
+    np.save(REF_DEPTH_PATH, ref_depth_full)
+
     data = {
         "base_depth_m": float(base_depth_m),
         "fecha_calibracion": datetime.now().isoformat(),
@@ -56,12 +68,20 @@ def guardar_calibracion_disco(base_depth_m):
     }
     with open(CALIBRATION_PATH, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-    print(f"[ARCHIVO GUARDADO] {CALIBRATION_PATH} -> ROI: {data['roi']} | Base: {base_depth_m:.3f} m")
+    print(f"[CALIBRACIÓN GUARDADA] ROI: {data['roi']} | Plato balanza: {base_depth_m:.3f} m")
 
 
 def cargar_calibracion_disco():
-    """Recupera la calibración y coordenadas ROI guardadas en disco."""
-    global ROI_X1, ROI_Y1, ROI_X2, ROI_Y2
+    """Recupera la calibración, coordenadas ROI e imágenes de referencia guardadas en disco."""
+    global ROI_X1, ROI_Y1, ROI_X2, ROI_Y2, ref_color_full, ref_depth_full
+    if os.path.exists(REF_COLOR_PATH):
+        ref_color_full = cv2.imread(REF_COLOR_PATH)
+    if os.path.exists(REF_DEPTH_PATH):
+        try:
+            ref_depth_full = np.load(REF_DEPTH_PATH)
+        except Exception:
+            ref_depth_full = None
+
     if os.path.exists(CALIBRATION_PATH):
         try:
             with open(CALIBRATION_PATH, "r", encoding="utf-8") as f:
@@ -238,8 +258,24 @@ def pixel_to_3d(x, y, depth_m):
     return np.array(rs.rs2_deproject_pixel_to_point(intrinsics, [float(x), float(y)], float(depth_m)))
 
 
+def capturar_profundidad_promediada(n_frames=5):
+    """Toma la mediana pixel a pixel de varios frames consecutivos para eliminar fluctuación LiDAR."""
+    depth_stack = []
+    color_snap = None
+    for _ in range(n_frames):
+        with frame_lock:
+            if latest_color_image is not None and latest_depth_image is not None:
+                color_snap = latest_color_image.copy()
+                depth_stack.append(latest_depth_image.copy())
+        time.sleep(0.03)
+
+    if not depth_stack or color_snap is None:
+        return None, None
+    return color_snap, np.median(np.stack(depth_stack, axis=0), axis=0)
+
+
 def ejecutar_mobilesam_en_imagen(img_bgr, pos_points, neg_points):
-    """Ejecuta MobileSAM ONNX sobre el recorte de la balanza."""
+    """Ejecuta MobileSAM ONNX sobre la imagen RGB dentro del ROI."""
     orig_h, orig_w = img_bgr.shape[:2]
     img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
 
@@ -304,19 +340,18 @@ def ejecutar_mobilesam_en_imagen(img_bgr, pos_points, neg_points):
         mask_2d = cv2.resize(mask_2d.astype(np.float32), (orig_w, orig_h))
 
     binary_mask = (mask_2d > 0.0).astype(np.uint8) * 255
-    return cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    return cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
 
 def calibrar_base(manual_roi=None):
     """
-    Calibra la altura base 3D de la Ultegra 2 usando el rectángulo manual dibujado
-    (o el ROI actual) y guarda todo en calibracion_base.json.
+    Calibra el rectángulo amarillo, captura el fondo limpio RGB + 3D promediado y detecta
+    la distancia exacta al plato oscuro de la Ultegra 2.
     """
     global cached_base_depth_m, ROI_X1, ROI_Y1, ROI_X2, ROI_Y2
-    with frame_lock:
-        if latest_depth_image is None:
-            return False
-        depth_image = latest_depth_image.copy()
+    color_image, depth_image = capturar_profundidad_promediada(n_frames=6)
+    if color_image is None or depth_image is None:
+        return False
 
     if manual_roi is not None and len(manual_roi) == 4:
         x1, y1, x2, y2 = map(int, manual_roi)
@@ -325,13 +360,20 @@ def calibrar_base(manual_roi=None):
         ROI_X2 = min(639, max(x1, x2))
         ROI_Y2 = min(479, max(y1, y2))
 
-    pad = 8 if (ROI_X2 - ROI_X1) > 30 and (ROI_Y2 - ROI_Y1) > 30 else 0
-    roi_depth = depth_image[ROI_Y1 + pad:ROI_Y2 - pad, ROI_X1 + pad:ROI_X2 - pad]
+    roi_depth = depth_image[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
+    roi_color = color_image[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
     valid_depths = roi_depth[(roi_depth > MIN_DISTANCE_M) & (roi_depth < MAX_DISTANCE_M)]
+
     if len(valid_depths) > 20:
-        cached_base_depth_m = float(np.median(valid_depths))
-        guardar_calibracion_disco(cached_base_depth_m)
-        print(f"[CALIBRACIÓN MANUAL OK] ROI: ({ROI_X1}, {ROI_Y1}) -> ({ROI_X2}, {ROI_Y2}) | Base: {cached_base_depth_m:.3f} m")
+        gray_roi = cv2.cvtColor(roi_color, cv2.COLOR_BGR2GRAY)
+        dark_platform = (gray_roi < 95) & (roi_depth > MIN_DISTANCE_M) & (roi_depth < MAX_DISTANCE_M)
+        if np.count_nonzero(dark_platform) > 100:
+            cached_base_depth_m = float(np.median(roi_depth[dark_platform]))
+        else:
+            cached_base_depth_m = float(np.percentile(valid_depths, 35))
+
+        guardar_calibracion_disco(cached_base_depth_m, color_image, depth_image)
+        print(f"[CALIBRACIÓN FONDO OK] ROI: ({ROI_X1}, {ROI_Y1}) -> ({ROI_X2}, {ROI_Y2}) | Plato balanza: {cached_base_depth_m:.3f} m")
         return True
     return False
 
@@ -391,52 +433,66 @@ def detectar_mano_yolo(roi_bgr):
     return bool(np.any((class_ids == 0) & (scores > AI_CONFIDENCE)))
 
 
-def limpiar_bordes_roi(mask, margen=8):
-    """Elimina cualquier detección pegada al borde exterior del rectángulo amarillo (marco blanco de la balanza)."""
-    h, w = mask.shape[:2]
-    m = min(margen, h // 6, w // 6)
-    mask[:m, :] = 0
-    mask[h - m:, :] = 0
-    mask[:, :m] = 0
-    mask[:, w - m:] = 0
-    return mask
-
-
-def encontrar_semilla_y_fondo_3d(roi_bgr, roi_depth):
+def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
     """
-    Localiza el centro real del paquete dentro de la plataforma Ultegra 2
-    combinando elevación 3D y contraste de color respecto a la goma oscura de la balanza.
+    Aísla el paquete con precisión eliminando bordes de sombra LiDAR:
+    1. Detecta elevación 3D y contraste RGB contra el fondo calibrado.
+    2. Si el objeto tiene altura > 2.5 cm, recorta solo la meseta superior (tapa de la caja)
+       para que las paredes inclinadas o sombras laterales no ensanchen el rectángulo.
     """
     h, w = roi_bgr.shape[:2]
     valid_mask = (roi_depth > MIN_DISTANCE_M) & (roi_depth < MAX_DISTANCE_M)
 
-    lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
-    m = max(6, min(12, h // 8, w // 8))
-    sample_pts = np.vstack([
-        lab[3:m, 3:w-3].reshape(-1, 3),
-        lab[h-m:h-3, 3:w-3].reshape(-1, 3),
-        lab[3:h-3, 3:m].reshape(-1, 3),
-        lab[3:h-3, w-m:w-3].reshape(-1, 3)
-    ])
-    bg_color = np.median(sample_pts, axis=0)
-    diff = np.linalg.norm(lab.astype(np.float32) - bg_color.astype(np.float32), axis=2)
-    _, vis_mask = cv2.threshold(diff.astype(np.uint8), 22, 255, cv2.THRESH_BINARY)
-    vis_mask = limpiar_bordes_roi(vis_mask, margen=8)
-    vis_mask = cv2.morphologyEx(vis_mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-    vis_mask = cv2.morphologyEx(vis_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    # 1. Diferencia RGB contra fondo calibrado
+    if ref_color_full is not None and ref_color_full.shape[:2] == (480, 640):
+        ref_crop = ref_color_full[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
+        blur_curr = cv2.GaussianBlur(roi_bgr, (7, 7), 0)
+        blur_ref = cv2.GaussianBlur(ref_crop, (7, 7), 0)
 
+        lab_curr = cv2.cvtColor(blur_curr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        lab_ref = cv2.cvtColor(blur_ref, cv2.COLOR_BGR2LAB).astype(np.float32)
+
+        l_offset = np.median(lab_curr[:, :, 0] - lab_ref[:, :, 0])
+        diff_l = np.abs((lab_curr[:, :, 0] - l_offset) - lab_ref[:, :, 0]) * 0.45
+        diff_ab = np.linalg.norm(lab_curr[:, :, 1:] - lab_ref[:, :, 1:], axis=2) * 1.8
+        total_diff = diff_l + diff_ab
+        _, vis_mask = cv2.threshold(np.clip(total_diff, 0, 255).astype(np.uint8), 28, 255, cv2.THRESH_BINARY)
+    else:
+        lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
+        m = max(6, min(12, h // 8, w // 8))
+        sample_pts = np.vstack([
+            lab[2:m, 2:w-2].reshape(-1, 3),
+            lab[h-m:h-2, 2:w-2].reshape(-1, 3),
+            lab[2:h-2, 2:m].reshape(-1, 3),
+            lab[2:h-2, w-m:w-2].reshape(-1, 3)
+        ])
+        bg_color = np.median(sample_pts, axis=0)
+        diff = np.linalg.norm(lab.astype(np.float32) - bg_color.astype(np.float32), axis=2)
+        _, vis_mask = cv2.threshold(diff.astype(np.uint8), 28, 255, cv2.THRESH_BINARY)
+
+    # 2. Máscara 3D contra el mapa calibrado
     elev_mask = np.zeros((h, w), dtype=np.uint8)
-    if np.count_nonzero(valid_mask) >= 30 and cached_base_depth_m is not None:
-        elevated = ((cached_base_depth_m - roi_depth) > 0.010) & valid_mask
-        elev_mask = limpiar_bordes_roi((elevated.astype(np.uint8)) * 255, margen=8)
-        elev_mask = cv2.morphologyEx(elev_mask, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
-        elev_mask = cv2.morphologyEx(elev_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    has_ref_depth = ref_depth_full is not None and ref_depth_full.shape == (480, 640)
+    if has_ref_depth:
+        ref_d_crop = ref_depth_full[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
+        valid_both = valid_mask & (ref_d_crop > MIN_DISTANCE_M) & (ref_d_crop < MAX_DISTANCE_M)
+        elevated = ((ref_d_crop - roi_depth) > 0.015) & valid_both
+        elev_mask = (elevated.astype(np.uint8)) * 255
+    elif np.count_nonzero(valid_mask) >= 30 and cached_base_depth_m is not None:
+        elevated = ((cached_base_depth_m - roi_depth) > 0.015) & valid_mask
+        elev_mask = (elevated.astype(np.uint8)) * 255
+
+    # Limpiar ruido fino antes de unir
+    vis_mask = cv2.morphologyEx(vis_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    elev_mask = cv2.morphologyEx(elev_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
     combined_mask = cv2.bitwise_or(vis_mask, elev_mask)
-    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
     contours, _ = cv2.findContours(combined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    valid_cnts = [c for c in contours if cv2.contourArea(c) > 400]
+    roi_area = h * w
+    valid_cnts = [c for c in contours if 350 < cv2.contourArea(c) < (roi_area * 0.70)]
 
     if not valid_cnts:
         return None, [], 0, combined_mask
@@ -451,11 +507,30 @@ def encontrar_semilla_y_fondo_3d(roi_bgr, roi_depth):
         cx_c = M_c["m10"] / M_c["m00"]
         cy_c = M_c["m01"] / M_c["m00"]
         dist = np.hypot(cx_c - roi_cx, cy_c - roi_cy)
-        return area / (1.0 + (dist / 40.0))
+        return area / (1.0 + (dist / 50.0))
 
     biggest = max(valid_cnts, key=score_contorno)
     max_area = cv2.contourArea(biggest)
-    real_packages = [c for c in valid_cnts if cv2.contourArea(c) >= (max_area * 0.30)]
+    real_packages = [c for c in valid_cnts if cv2.contourArea(c) >= (max_area * 0.35)]
+
+    # Refinar la máscara quedándonos solo con la meseta superior de la caja (evita desborde lateral sobre el plato)
+    obj_only = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(obj_only, [biggest], -1, 255, -1)
+    obj_depths = roi_depth[(obj_only == 255) & valid_mask]
+
+    if len(obj_depths) > 20 and cached_base_depth_m is not None:
+        top_d = float(np.percentile(obj_depths, 25))
+        box_height_m = cached_base_depth_m - top_d
+        # Si la caja mide más de 3 cm de alto, filtrar los píxeles de transición/sombra lateral
+        if box_height_m > 0.030:
+            plateau = (roi_depth <= (top_d + 0.025)) & (obj_only == 255) & valid_mask
+            plateau_mask = (plateau.astype(np.uint8)) * 255
+            plateau_mask = cv2.morphologyEx(plateau_mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+            plateau_mask = cv2.morphologyEx(plateau_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+            p_cnts, _ = cv2.findContours(plateau_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if p_cnts and cv2.contourArea(max(p_cnts, key=cv2.contourArea)) > 350:
+                biggest = max(p_cnts, key=cv2.contourArea)
+                combined_mask = plateau_mask
 
     M = cv2.moments(biggest)
     if M["m00"] == 0:
@@ -464,44 +539,56 @@ def encontrar_semilla_y_fondo_3d(roi_bgr, roi_depth):
     cx = int(M["m10"] / M["m00"])
     cy = int(M["m01"] / M["m00"])
 
-    neg_y, neg_x = np.where(combined_mask == 0)
-    neg_points = []
-    if len(neg_x) >= 4:
-        idxs = np.linspace(0, len(neg_x) - 1, 4, dtype=int)
+    # Puntos negativos bien pegados fuera del contorno para frenar cualquier expansión lateral de MobileSAM
+    dilated = cv2.dilate(combined_mask, np.ones((19, 19), np.uint8), iterations=1)
+    ring_neg = cv2.subtract(dilated, cv2.dilate(combined_mask, np.ones((9, 9), np.uint8), iterations=1))
+
+    neg_points = [
+        (8, 8), (w - 8, 8), (8, h - 8), (w - 8, h - 8)
+    ]
+    ry, rx = np.where(ring_neg > 0)
+    if len(rx) >= 8:
+        idxs = np.linspace(0, len(rx) - 1, 8, dtype=int)
         for idx in idxs:
-            neg_points.append((int(neg_x[idx]), int(neg_y[idx])))
+            neg_points.append((int(rx[idx]), int(ry[idx])))
 
     return (cx, cy), neg_points, len(real_packages), combined_mask
 
 
 def segmentar_paquete_mobilesam(roi_bgr, seed_xy, neg_points, fallback_mask):
-    """Segmenta el paquete completo con MobileSAM y devuelve su rectángulo exterior rotado."""
+    """
+    Ejecuta MobileSAM con 1 punto semilla central y anillo negativo alrededor del paquete,
+    intersectando con la máscara depurada para evitar saltos laterales en el ancho.
+    """
     orig_h, orig_w = roi_bgr.shape[:2]
-    binary_mask = ejecutar_mobilesam_en_imagen(roi_bgr, [seed_xy], neg_points)
-    binary_mask = limpiar_bordes_roi(binary_mask, margen=6)
-
-    contours, _ = cv2.findContours(binary_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     roi_area = orig_h * orig_w
 
+    sam_mask = ejecutar_mobilesam_en_imagen(roi_bgr, [seed_xy], neg_points)
+
+    # Intersectar MobileSAM con una tolerancia máxima de 6px alrededor de fallback_mask
+    # Esto permite a MobileSAM ajustar los bordes rectos de la caja sin jamás saltar al plato negro
+    allowed_zone = cv2.dilate(fallback_mask, np.ones((7, 7), np.uint8), iterations=1)
+    refined_mask = cv2.bitwise_and(sam_mask, allowed_zone)
+    refined_mask = cv2.morphologyEx(refined_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    refined_mask = cv2.morphologyEx(refined_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    contours, _ = cv2.findContours(refined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     sam_target = None
     for c in sorted(contours, key=cv2.contourArea, reverse=True):
         area = cv2.contourArea(c)
-        if 350 < area < (roi_area * 0.85):
+        if 350 < area < (roi_area * 0.65):
             if cv2.pointPolygonTest(c, (float(seed_xy[0]), float(seed_xy[1])), False) >= 0:
                 sam_target = c
                 break
 
-    fb_contours, _ = cv2.findContours(fallback_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    fb_target = max(fb_contours, key=cv2.contourArea) if fb_contours else None
-
-    if sam_target is not None and fb_target is not None:
-        biggest = sam_target if cv2.contourArea(sam_target) >= (cv2.contourArea(fb_target) * 0.85) else fb_target
-    elif sam_target is not None:
+    if sam_target is not None:
         biggest = sam_target
-    elif fb_target is not None and cv2.contourArea(fb_target) >= 350:
-        biggest = fb_target
     else:
-        return None
+        fb_contours, _ = cv2.findContours(fallback_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        valid_fb = [c for c in fb_contours if 350 < cv2.contourArea(c) < (roi_area * 0.65)]
+        if not valid_fb:
+            return None
+        biggest = max(valid_fb, key=cv2.contourArea)
 
     cnt_global = biggest + np.array([[[ROI_X1, ROI_Y1]]])
     rect = cv2.minAreaRect(cnt_global)
@@ -539,7 +626,6 @@ def guardar_evidencia_fotografica(color_original, detected_items, alert_msg, sta
             cx, cy = item["center"]
             cv2.circle(annotated, (cx, cy), 4, (0, 0, 255), -1)
 
-            # Cartel fijo en la esquina superior izquierda (no tapa la caja ni la balanza)
             y_box = top_offset + (idx * 34)
             (tw, th), _ = cv2.getTextSize(item["label"], cv2.FONT_HERSHEY_SIMPLEX, 0.62, 2)
             cv2.rectangle(annotated, (10, y_box), (22 + tw, y_box + th + 12), (0, 0, 0), -1)
@@ -554,19 +640,17 @@ def guardar_evidencia_fotografica(color_original, detected_items, alert_msg, sta
 
 def medir_paquete_actual():
     global last_measurement, last_alert_message, last_payload_json
-    with frame_lock:
-        if latest_color_image is None or latest_depth_image is None:
-            print("[AVISO] La cámara aún no ha capturado frames.")
-            return {}
-        color_image = latest_color_image.copy()
-        depth_image = latest_depth_image.copy()
+    color_image, depth_image = capturar_profundidad_promediada(n_frames=5)
+    if color_image is None or depth_image is None:
+        print("[AVISO] La cámara aún no ha capturado frames.")
+        return {}
 
     peso_kg, peso_lb, estado_balanza, puerto_hid = leer_peso_ultegra2()
 
     roi_crop = color_image[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
     roi_depth = depth_image[ROI_Y1:ROI_Y2, ROI_X1:ROI_X2]
     hand_detected = detectar_mano_yolo(roi_crop)
-    seed_xy, neg_points, num_bultos, fallback_mask = encontrar_semilla_y_fondo_3d(roi_crop, roi_depth)
+    seed_xy, neg_points, num_bultos, fallback_mask = encontrar_semilla_y_mascara_precisa(roi_crop, roi_depth)
 
     detected_items = []
     if not hand_detected and seed_xy is not None:
@@ -577,7 +661,7 @@ def medir_paquete_actual():
             obj_depths = depth_image[(mask_poly == 255) & (depth_image > MIN_DISTANCE_M) & (depth_image < MAX_DISTANCE_M)]
 
             if len(obj_depths) > 10:
-                top_distance_m = float(np.percentile(obj_depths, 25))
+                top_distance_m = float(np.median(obj_depths))
             elif cached_base_depth_m is not None:
                 top_distance_m = cached_base_depth_m - 0.05
             else:
@@ -585,17 +669,11 @@ def medir_paquete_actual():
 
             if cached_base_depth_m is not None:
                 base_m = cached_base_depth_m
+            elif ref_depth_full is not None and ref_depth_full.shape == (480, 640):
+                ref_poly_depths = ref_depth_full[(mask_poly == 255) & (ref_depth_full > MIN_DISTANCE_M) & (ref_depth_full < MAX_DISTANCE_M)]
+                base_m = float(np.percentile(ref_poly_depths, 25)) if len(ref_poly_depths) > 10 else top_distance_m
             else:
-                x_min, y_min = np.min(box_pts, axis=0)
-                x_max, y_max = np.max(box_pts, axis=0)
-                pad = 25
-                bx1, by1 = max(ROI_X1, x_min - pad), max(ROI_Y1, y_min - pad)
-                bx2, by2 = min(ROI_X2, x_max + pad), min(ROI_Y2, y_max + pad)
-                outer_mask = np.zeros(depth_image.shape, dtype=np.uint8)
-                outer_mask[by1:by2, bx1:bx2] = 255
-                outer_mask[mask_poly == 255] = 0
-                ring_depths = depth_image[(outer_mask == 255) & (depth_image > MIN_DISTANCE_M) & (depth_image < MAX_DISTANCE_M)]
-                base_m = float(np.median(ring_depths)) if len(ring_depths) > 20 else top_distance_m
+                base_m = top_distance_m
 
             alto_cm = round(max(0.5, (base_m - top_distance_m) * 100.0), 1)
 
@@ -650,7 +728,7 @@ def medir_paquete_actual():
         largo_cm = 0.0
         ancho_cm = 0.0
         alto_cm = 0.0
-        mensaje = alert_msg or "No se detectó caja sobre la Ultegra 2"
+        mensaje = alert_msg or "No se detectó caja sobre la zona calibrada"
         print(f"\n[AVISO] Estado: {status_code} | Peso Ultegra 2: {peso_kg:.3f} kg ({peso_lb:.3f} lb) [{estado_balanza}]\n")
 
     volumen_cm3 = round(largo_cm * ancho_cm * alto_cm, 2)
@@ -686,7 +764,7 @@ def console_listener():
     if cached_base_depth_m is None:
         calibrar_base()
     print("\n" + "=" * 55)
-    print(" DIMENSIONADOR MOBILESAM + ULTEGRA 2 HID LISTO")
+    print(" DIMENSIONADOR MOBILESAM (ALTA PRECISIÓN) + ULTEGRA 2")
     print(f" ROI Activo: ({ROI_X1}, {ROI_Y1}) -> ({ROI_X2}, {ROI_Y2})")
     print(f" Fotos guardadas en: {os.path.abspath(CAPTURES_DIR)}")
     print(" Presione [ENTER] para medir, pesar y guardar foto.")
@@ -727,7 +805,6 @@ def generate_frames():
                 cx, cy = item["center"]
                 cv2.circle(output, (cx, cy), 4, (0, 0, 255), -1)
 
-                # Cartel fijo en la esquina superior izquierda (no tapa la caja ni la balanza)
                 y_box = top_offset + (idx * 34)
                 (tw, th), _ = cv2.getTextSize(item["label"], cv2.FONT_HERSHEY_SIMPLEX, 0.62, 2)
                 cv2.rectangle(output, (10, y_box), (22 + tw, y_box + th + 12), (0, 0, 0), -1)
@@ -748,16 +825,16 @@ def generate_frames():
 def index():
     return '''<html>
 <body style="background:#111;color:#fff;font-family:sans-serif;text-align:center;">
-    <h3>Dimensionador 3D (MobileSAM) + Balanza Ultegra 2 (USB HID)</h3>
+    <h3>Dimensionador 3D (MobileSAM Alta Precisión) + Balanza Ultegra 2 (USB HID)</h3>
     <div style="margin-bottom:12px;">
-        <button id="btnManual" onclick="activarModoManual()" style="padding:10px 18px;font-size:15px;background:#e0a800;color:#000;font-weight:bold;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Calibrar Manualmente (Dibujar Rectángulo)</button>
-        <button onclick="fetch('/calibrate', {method:'POST'}).then(r=>r.json()).then(d=>alert('Altura base calibrada: ' + JSON.stringify(d.roi)))" style="padding:10px 18px;font-size:15px;background:#007bff;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Calibrar Solo Altura</button>
+        <button id="btnManual" onclick="activarModoManual()" style="padding:10px 18px;font-size:15px;background:#e0a800;color:#000;font-weight:bold;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Calibrar Manualmente (Dibujar Zona y Fondo)</button>
+        <button onclick="fetch('/calibrate', {method:'POST'}).then(r=>r.json()).then(d=>alert('Fondo y altura recalibrados en zona: ' + JSON.stringify(d.roi)))" style="padding:10px 18px;font-size:15px;background:#007bff;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Recalibrar Fondo Actual</button>
         <button onclick="fetch('/scan', {method:'POST'})" style="padding:10px 22px;font-size:15px;background:#28a745;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Medir + Pesar + Foto [ENTER]</button>
         <button onclick="fetch('/test-balanza').then(r=>r.json()).then(d=>alert(JSON.stringify(d, null, 2)))" style="padding:10px 18px;font-size:15px;background:#6c757d;color:#fff;border:none;border-radius:4px;cursor:pointer;margin-right:8px;">Probar Balanza HID</button>
         <a href="/fotos" target="_blank" style="padding:10px 18px;font-size:15px;background:#fd7e14;color:#fff;text-decoration:none;border-radius:4px;display:inline-block;">Ver Fotos Guardadas</a>
     </div>
     <p id="instruccionManual" style="display:none;color:#ffd700;font-weight:bold;font-size:15px;margin:6px 0;">
-        MODO CALIBRACIÓN MANUAL ACTIVO: Haz clic en una esquina de la plataforma de la balanza y arrastra hasta la esquina opuesta.
+        MODO CALIBRACIÓN MANUAL ACTIVO (BALANZA VACÍA): Dibuja el rectángulo cubriendo toda el área donde irán las cajas grandes.
     </p>
     <div style="position:relative;display:inline-block;">
         <img id="stream" src="/video" draggable="false" style="max-width:100%;border:2px solid #333;user-select:none;"/>
@@ -785,7 +862,7 @@ def index():
             } else {
                 canvas.style.display = 'none';
                 instruccion.style.display = 'none';
-                btnManual.innerText = 'Calibrar Manualmente (Dibujar Rectángulo)';
+                btnManual.innerText = 'Calibrar Manualmente (Dibujar Zona y Fondo)';
                 btnManual.style.background = '#e0a800';
                 btnManual.style.color = '#000';
             }
@@ -826,7 +903,7 @@ def index():
             const y2 = Math.max(startY, pos.y);
 
             if ((x2 - x1) < 20 || (y2 - y1) < 20) {
-                alert('El rectángulo es muy pequeño. Arrastra cubriendo toda la plataforma de la balanza.');
+                alert('El rectángulo es muy pequeño.');
                 return;
             }
 
@@ -839,9 +916,9 @@ def index():
             .then(d => {
                 activarModoManual();
                 if (d.status === 'ok') {
-                    alert('¡Guardado en calibracion_base.json!\\nRectángulo: [' + d.roi.join(', ') + ']\\nDistancia base: ' + d.base_depth_m.toFixed(3) + ' m');
+                    alert('¡Zona y fondo guardados!\\nRectángulo: [' + d.roi.join(', ') + ']\\nPlato balanza: ' + d.base_depth_m.toFixed(3) + ' m');
                 } else {
-                    alert('Error al calibrar profundidad 3D. Verifica que la cámara vea la balanza.');
+                    alert('Error al calibrar profundidad 3D.');
                 }
             });
         });
