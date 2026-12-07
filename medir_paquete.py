@@ -9,6 +9,7 @@ import threading
 import time
 from datetime import datetime
 import urllib.request
+import urllib.error
 import pyrealsense2 as rs
 import numpy as np
 import cv2
@@ -43,6 +44,7 @@ ROI_X2, ROI_Y2 = 460, 360
 
 # --- CONFIGURACIÓN DE INTEGRACIÓN TMS ---
 TMS_API_TOKEN = os.getenv("TMS_API_TOKEN", "stLH7U7PkIOPyNV6BXPN9XQvwVIw9E6jNQ6y3tTX0GFWYzXFtgHLxlnhLkl4")
+TMS_WEBHOOK_URL = os.getenv("TMS_WEBHOOK_URL", "")  # Ej: "http://localhost:8000/api/webhook/dimensionador"
 
 # --- CONFIGURACIÓN BALANZA FAIRBANKS ULTEGRA 2 (USB HID) ---
 FAIRBANKS_VID = "00000B67"
@@ -388,6 +390,36 @@ def encode_file_base64(filepath):
     return None
 
 
+def enviar_a_tms_webhook(payload_completo):
+    """Envía en segundo plano los datos y ambas fotos (Base64) al endpoint configurado en TMS_WEBHOOK_URL."""
+    url = os.getenv("TMS_WEBHOOK_URL", TMS_WEBHOOK_URL).strip()
+    if not url:
+        return
+
+    def _post_worker():
+        try:
+            body = json.dumps(payload_completo).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {TMS_API_TOKEN}"
+                },
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp_text = resp.read().decode("utf-8", errors="ignore")
+                print(f"[TMS WEBHOOK OK] HTTP {resp.status} -> {resp_text[:180]}")
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            print(f"[TMS WEBHOOK ERROR HTTP {e.code}] {err_body[:180]}")
+        except Exception as e:
+            print(f"[TMS WEBHOOK ERROR] No se pudo enviar a {url}: {e}")
+
+    threading.Thread(target=_post_worker, daemon=True).start()
+
+
 def camera_worker():
     global latest_color_image, latest_depth_image
     while True:
@@ -452,7 +484,6 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
         lab_curr = cv2.cvtColor(blur_curr, cv2.COLOR_BGR2LAB).astype(np.float32)
         lab_ref = cv2.cvtColor(blur_ref, cv2.COLOR_BGR2LAB).astype(np.float32)
 
-        # Usar mediana de los bordes exteriores (donde aún se ve fondo) para compensar exposición
         border_diff = np.concatenate([
             (lab_curr[0, :, 0] - lab_ref[0, :, 0]),
             (lab_curr[-1, :, 0] - lab_ref[-1, :, 0]),
@@ -492,14 +523,12 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
     vis_mask = cv2.morphologyEx(vis_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     elev_mask = cv2.morphologyEx(elev_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
-    # Cerrar huecos internos (etiquetas blancas o logos negros sobre cajas grandes)
     combined_mask = cv2.bitwise_or(vis_mask, elev_mask)
     combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
     combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
     contours, _ = cv2.findContours(combined_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     roi_area = h * w
-    # Permitir hasta el 96% del ROI para cajas grandes como la de ThinkPad
     valid_cnts = [c for c in contours if 350 < cv2.contourArea(c) < (roi_area * 0.96)]
 
     if not valid_cnts:
@@ -521,7 +550,6 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
     max_area = cv2.contourArea(biggest)
     real_packages = [c for c in valid_cnts if cv2.contourArea(c) >= (max_area * 0.35)]
 
-    # Refinar la meseta superior solo si el objeto ocupa menos del 55% del ROI (cajas altas y angostas)
     obj_only = np.zeros((h, w), dtype=np.uint8)
     cv2.drawContours(obj_only, [biggest], -1, 255, -1)
     obj_depths = roi_depth[(obj_only == 255) & valid_mask]
@@ -546,9 +574,7 @@ def encontrar_semilla_y_mascara_precisa(roi_bgr, roi_depth):
     cx = int(M["m10"] / M["m00"])
     cy = int(M["m01"] / M["m00"])
 
-    # Puntos negativos dinámicos: buscar SOLO en píxeles donde combined_mask == 0 (fondo real visible)
     free_bg = (combined_mask == 0).astype(np.uint8) * 255
-    # Erosionar un poco el fondo libre para asegurar que los puntos negativos no toquen el borde de la caja
     free_bg_safe = cv2.erode(free_bg, np.ones((5, 5), np.uint8), iterations=1)
     fy, fx = np.where(free_bg_safe > 0)
     if len(fx) == 0:
@@ -649,7 +675,7 @@ def guardar_evidencia_fotografica(color_original, detected_items, alert_msg, sta
     return path_original, path_medida
 
 
-def medir_paquete_actual():
+def medir_paquete_actual(guia_id=None, enviar_webhook=True):
     global last_measurement, last_alert_message, last_payload_json
     color_image, depth_image = capturar_profundidad_promediada(n_frames=5)
     if color_image is None or depth_image is None:
@@ -746,6 +772,7 @@ def medir_paquete_actual():
     peso_volumetrico_kg = round(volumen_cm3 / 5000.0, 3)
 
     payload = {
+        "guia_id": guia_id,
         "status": status_code,
         "mensaje": mensaje,
         "largo_cm": largo_cm,
@@ -759,6 +786,10 @@ def medir_paquete_actual():
         "balanza_puerto": puerto_hid,
         "foto_original": foto_orig,
         "foto_medida": foto_med,
+        "foto_original_nombre": os.path.basename(foto_orig),
+        "foto_medida_nombre": os.path.basename(foto_med),
+        "foto_original_base64": encode_file_base64(foto_orig),
+        "foto_medida_base64": encode_file_base64(foto_med),
         "timestamp": int(time.time())
     }
 
@@ -766,6 +797,9 @@ def medir_paquete_actual():
         last_measurement = detected_items
         last_alert_message = alert_msg
         last_payload_json = payload
+
+    if enviar_webhook:
+        enviar_a_tms_webhook(payload)
 
     return payload
 
@@ -987,7 +1021,9 @@ def calibrate_endpoint():
 
 @app.route('/scan', methods=['POST', 'GET'])
 def scan_endpoint():
-    payload = medir_paquete_actual()
+    req_data = request.get_json(silent=True) or {}
+    guia_id = req_data.get('guia_id') or request.args.get('guia_id')
+    payload = medir_paquete_actual(guia_id=guia_id, enviar_webhook=True)
     return jsonify(payload)
 
 
@@ -1012,20 +1048,8 @@ def tms_dimensionar_endpoint():
     req_data = request.get_json(silent=True) or {}
     guia_id = req_data.get('guia_id') or request.args.get('guia_id')
 
-    payload = medir_paquete_actual()
-    response_data = {}
-
-    if guia_id:
-        response_data["guia_id"] = guia_id
-
-    response_data.update(payload)
-
-    if payload.get("foto_medida"):
-        response_data["foto_medida_base64"] = encode_file_base64(payload.get("foto_medida"))
-    if payload.get("foto_original"):
-        response_data["foto_original_base64"] = encode_file_base64(payload.get("foto_original"))
-
-    return jsonify(response_data)
+    payload = medir_paquete_actual(guia_id=guia_id, enviar_webhook=True)
+    return jsonify(payload)
 
 
 @app.route('/video')
